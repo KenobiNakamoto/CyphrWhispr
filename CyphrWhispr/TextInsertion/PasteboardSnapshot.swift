@@ -13,6 +13,8 @@ import AppKit
 struct PasteboardSnapshot {
     private let items: [Snapshot]
     private let changeCount: Int
+    static let ownerUTI = NSPasteboard.PasteboardType("com.cyphr.whispr.clipboard-owner")
+    private static let ownerID = UUID().uuidString
 
     private struct Snapshot {
         let payloads: [NSPasteboard.PasteboardType: Data]
@@ -43,6 +45,7 @@ struct PasteboardSnapshot {
         pasteboard.clearContents()
         let item = NSPasteboardItem()
         item.setString(text, forType: .string)
+        item.setString(ownerID, forType: ownerUTI)
         // Empty-string markers are the convention nspasteboard.org documents.
         item.setString("", forType: transientUTI)
         item.setString("", forType: concealedUTI)
@@ -53,6 +56,9 @@ struct PasteboardSnapshot {
     /// enough after their synthetic ⌘V that the receiving app has actually
     /// read from the pasteboard.
     func restore(to pasteboard: NSPasteboard = .general) {
+        // Preserve anything the user copied after dictation began.
+        guard pasteboard.changeCount == changeCount ||
+              pasteboard.string(forType: Self.ownerUTI) == Self.ownerID else { return }
         pasteboard.clearContents()
         let restored: [NSPasteboardItem] = items.map { snap in
             let item = NSPasteboardItem()

@@ -26,8 +26,30 @@ enum PillPhase: Equatable, Hashable, Sendable {
 
 @MainActor
 final class PillViewModel: ObservableObject {
-    @Published var phase: PillPhase = .idle
-    @Published var level: Float = 0
+    @Published var phase: PillPhase = .idle {
+        didSet {
+            if phase == .processing && oldValue != .processing {
+                processingStart = CACurrentMediaTime()
+            }
+        }
+    }
+    private(set) var processingStart = 0.0
+    private(set) var openingStart = -Double.infinity
+    private(set) var envelope = SpeechEnvelope()
+    @Published var level: Float = 0 {
+        didSet { envelope.receive(level, at: CACurrentMediaTime()) }
+    }
+
+    private(set) var firstWave = 0
+
+    func beginRecording(firstWave: Int = Int.random(in: 0..<VelvetFrame.count)) {
+        self.firstWave = firstWave
+
+        envelope = SpeechEnvelope()
+        level = 0
+        openingStart = CACurrentMediaTime()
+        phase = .armed
+    }
 
     var isRecording: Bool { phase == .armed || phase == .listening }
 
@@ -143,24 +165,12 @@ final class PillViewModel: ObservableObject {
     }
 }
 
-/// The black pill that floats at the bottom of the screen.
-///
-/// Design choices (per the latest user direction):
-///   • Body is **fully solid black** — no gradient, no inset glass effect.
-///   • All visual interest is in the **rim**: a static hairline + an animated
-///     conic-gradient "comet" that orbits the capsule + an outer blurred halo
-///     that gives the rim a high-quality glow without bleeding through the body.
-///   • Content (triangle, circle, waveform) is positioned absolutely inside
-///     a leading-anchored ZStack so bar X positions are pixel-deterministic
-///     and align with the design spec's geometry. Vertical centring is done
-///     per-element via `(pillHeight - elementHeight) / 2`.
+/// The interactive preview and floating panel share the same rendering path.
 struct PillView: View {
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    private var reduceMotion: Bool { systemReduceMotion || prefs.reducePillMotion }
     @ObservedObject var viewModel: PillViewModel
-    /// Owns the user's chosen accent — fed into the comet gradient below so
-    /// the rim halo retints the moment the user picks a new color in
-    /// Settings → About → Accent. Passed in explicitly (rather than via
-    /// EnvironmentObject) because the pill window is hosted outside the
-    /// Settings scene's environment.
+    @ObservedObject private var velvet = VelvetStore.shared
     @ObservedObject var prefs: PreferencesStore = .shared
 
     // Visible pill geometry — half of the previous spec size.
@@ -184,22 +194,74 @@ struct PillView: View {
             case .installOutro(let progress):
                 installOutroBody(progress: progress)
             case .idle, .armed, .listening, .processing:
-                normalBody
+                TimelineView(.animation(minimumInterval: 1.0 / 60, paused: viewModel.phase == .idle || reduceMotion)) { _ in
+                    let now = CACurrentMediaTime()
+                    if prefs.pillStyle == .velvetFold, let gpu = velvet.pipelines {
+                        velvetBody(at: now, pipelines: gpu)
+                    } else {
+                        normalBody(at: now)
+                    }
+                }
             }
         }
+        .frame(width: Self.pillWidth, height: Self.pillHeight)
         .padding(EdgeInsets(top: 36, leading: 36, bottom: 48, trailing: 36))
+        .scaleEffect(prefs.pillSize.scale)
+        .frame(width: prefs.pillSize.panelSize.width, height: prefs.pillSize.panelSize.height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Dictation")
+        .accessibilityValue(viewModel.phase == .processing ? "Recording stopped. Finishing transcription" :
+                            viewModel.isRecording ? "Listening" : "Preparing")
     }
 
-    /// The existing pill content — used in every phase except `.spawning`.
-    /// Logic identical to the pre-spawn version of `body`; just lifted into
-    /// its own computed property so we can swap whole layouts cleanly.
-    @ViewBuilder
-    private var normalBody: some View {
+    private func velvetBody(at time: Double, pipelines: VelvetPipelines) -> some View {
+        let start = viewModel.openingStart
+        let idle = viewModel.phase == .idle
+        let age = idle ? 1.86 : (start.isFinite ? time - start : time)
+        let opening = reduceMotion || idle ? 1 : PillMotion.reveal(after: age)
+        let stopped = viewModel.phase == .processing
+        let finishing = stopped ? PillMotion.Finishing(elapsed: time - viewModel.processingStart,
+                                                       reduceMotion: reduceMotion) : nil
+        let level = idle ? 0 : viewModel.envelope.value(at: stopped ? viewModel.processingStart : time)
+        let input = VelvetFrame(elapsed: age, firstWave: viewModel.firstWave, level: level,
+                                finish: finishing?.progress ?? 0, pulse: finishing?.pulse ?? 0,
+                                reduced: reduceMotion, reveal: opening)
+        return ZStack {
+            Capsule(style: .continuous)
+                .fill(Color.black)
+                .frame(width: 169, height: 47)
+                .shadow(color: .black.opacity(0.5), radius: 13, y: 8)
+            VelvetView(pipelines: pipelines, frame: input)
+                .frame(width: 190, height: 68)
+                .allowsHitTesting(false)
+        }
+        .frame(width: Self.pillWidth, height: Self.pillHeight)
+        .scaleEffect(x: 0.78 + 0.22 * opening, y: 0.88 + 0.12 * opening)
+        .offset(y: 5 * (1 - opening))
+        .opacity(min(1, opening * 1.8))
+    }
+
+    private func normalBody(at time: Double) -> some View {
+        let elapsed = time - viewModel.openingStart
+        let opening = reduceMotion ? 1 : PillMotion.reveal(after: elapsed)
+        let bars = reduceMotion ? 1 : PillMotion.reveal(after: elapsed - 0.035)
+        let stopped = viewModel.phase == .processing
+        let stop = stopped ? PillMotion.Finishing(elapsed: time - viewModel.processingStart,
+                                                   reduceMotion: reduceMotion) : nil
+        let mix = stop?.progress ?? 0
+        let pulse = stop?.pulse ?? 0
+        // Freeze the last captured frame while it dissolves. No microphone
+        // movement or orbit should imply ongoing capture during finalization.
+        let sampleTime = stopped ? viewModel.processingStart : time
+        let level = viewModel.envelope.value(at: sampleTime)
+        let liveLevel = level * (1 - mix)
         let shape = Capsule(style: .continuous)
-        ZStack(alignment: .leading) {
-            // Capsule body — pure black with the existing two-shadow stack.
+        return ZStack(alignment: .leading) {
+            // A soft flash across the entire capsule marks the end of capture.
             shape
                 .fill(Color.black)
+                .overlay(shape.fill(prefs.accent.opacity(0.10 * mix + 0.14 * pulse)))
+                .overlay(shape.fill(.white.opacity(0.045 * mix + 0.085 * pulse)))
                 .frame(width: Self.pillWidth, height: Self.pillHeight)
                 .shadow(color: .black.opacity(0.50), radius: 16, x: 0, y: 8)
                 .shadow(color: .black.opacity(0.20), radius: 3, x: 0, y: 1)
@@ -208,40 +270,58 @@ struct PillView: View {
             // centers children vertically (alignment is leading-horizontal +
             // center-vertical), so we only specify x.
             DownTriangle()
-                .fill(Color.white)
+                .fill(Color.cwFg1)
                 .overlay(
                     DownTriangle()
-                        .stroke(.white, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                        .stroke(Color.cwFg1, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                 )
                 .frame(width: 18, height: 16)
                 .offset(x: 22)
 
             // Circle — left edge at x=47, vertical centring inherited from
             // ZStack alignment. Preserves the .listening level-bump scale.
-            Circle()
-                .fill(Color.white)
+            SolarSun()
+                .fill(Color.cwFg1)
                 .frame(width: 17, height: 17)
-                .scaleEffect(viewModel.phase == .listening
-                             ? 1.0 + CGFloat(min(viewModel.level, 1)) * 0.10
-                             : 1.0)
-                .animation(.easeOut(duration: 0.12), value: viewModel.level)
+                .scaleEffect(reduceMotion ? 1 : 1 + liveLevel * 0.09)
                 .offset(x: 47)
 
             // Waveform — first bar's left edge at x=90, group is exactly 45pt
             // wide (7 bars × 3pt + 6 gaps × 4pt). Pinning the frame to that
             // width makes the bar X positions pixel-deterministic instead of
             // depending on HStack flow.
-            WaveformView(level: viewModel.level, phase: viewModel.phase)
-                .frame(width: Self.waveformWidth, height: Self.pillHeight)
-                .offset(x: Self.waveformX, y: 0)
+            if mix < 1 {
+                WaveformView(level: level, time: sampleTime, reveal: bars, reduceMotion: reduceMotion)
+                    .frame(width: Self.waveformWidth, height: Self.pillHeight)
+                    .scaleEffect(y: 1 - mix * 0.7)
+                    .opacity(max(0, 1 - 1.6 * mix))
+                    .offset(x: Self.waveformX)
+            }
+            if stopped {
+                Text("Finishing")
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: 80)
+                    .offset(x: 73)
+                    .opacity(max(0, 1.4 * mix - 0.4))
+            }
         }
         .frame(width: Self.pillWidth, height: Self.pillHeight, alignment: .leading)
         .overlay(RimHighlights(visible: viewModel.phase != .idle,
-                               animating: viewModel.phase != .idle,
-                               intensity: (viewModel.phase == .listening ? 0.95 : 0.65),
-                               level: viewModel.level,
+                               animating: false,
+                               intensity: 0.65 + 0.3 * liveLevel,
+                               level: Float(liveLevel),
                                accent: prefs.accent,
-                               accentSecondary: prefs.accentSecondary))
+                               accentSecondary: prefs.accentSecondary,
+                               sampleTime: reduceMotion ? 0 : sampleTime))
+        .overlay(shape.strokeBorder(.white.opacity(0.22 * mix + 0.45 * pulse), lineWidth: 1.2))
+        .shadow(color: prefs.accent.opacity(0.12 * mix + 0.45 * pulse), radius: 11)
+        .scaleEffect(1 + 0.018 * pulse)
+        .scaleEffect(x: 0.78 + 0.22 * opening, y: 0.88 + 0.12 * opening)
+        .offset(y: 5 * (1 - opening))
+        .opacity(min(1, opening * 1.8))
     }
 
     /// Renders the pill mid-spawn: figures positioned by absolute offsets
@@ -267,15 +347,15 @@ struct PillView: View {
             // Triangle — absolute X by SpawnTimeline.triangleX. Vertical
             // centring inherited from ZStack(alignment: .leading).
             DownTriangle()
-                .fill(Color.white)
+                .fill(Color.cwFg1)
                 .frame(width: 18, height: 16)
                 .opacity(s.figureOpacity)
                 .scaleEffect(s.figureScale)
                 .offset(x: s.triangleX)
 
             // Circle — absolute X by SpawnTimeline.dotX.
-            Circle()
-                .fill(Color.white)
+            SolarSun()
+                .fill(Color.cwFg1)
                 .frame(width: 17, height: 17)
                 .opacity(s.figureOpacity)
                 .scaleEffect(s.figureScale)
@@ -291,7 +371,7 @@ struct PillView: View {
             ForEach(0..<7, id: \.self) { i in
                 let barHeight = SpawnTimeline.barHeights[i]
                 Capsule()
-                    .fill(Color.white)
+                    .fill(Color.cwFg1)
                     .frame(width: SpawnTimeline.barWidth, height: barHeight)
                     .opacity(s.barOpacities[i])
                     .offset(x: SpawnTimeline.barColumns[i])
@@ -304,8 +384,8 @@ struct PillView: View {
                           animating: true,
                           intensity: 0.85,
                           level: 0.0,
-                          accent: prefs.accent,
-                          accentSecondary: prefs.accentSecondary)
+                          accent: Color.cwAccent,
+                          accentSecondary: Color.cwAccentSecondary)
                 .opacity(s.rimOpacity)
         )
     }
@@ -333,14 +413,14 @@ extension PillView {
 
             // Vertical centring inherited from ZStack(alignment: .leading).
             DownTriangle()
-                .fill(Color.white)
+                .fill(Color.cwFg1)
                 .frame(width: 18, height: 16)
                 .opacity(s.figureOpacity)
                 .scaleEffect(s.figureScale)
                 .offset(x: s.triangleX)
 
-            Circle()
-                .fill(Color.white)
+            SolarSun()
+                .fill(Color.cwFg1)
                 .frame(width: 17, height: 17)
                 .opacity(s.figureOpacity)
                 .scaleEffect(s.figureScale)
@@ -356,7 +436,7 @@ extension PillView {
                 Text("compiling")
                     .font(.system(size: 12, weight: .regular))
                     .tracking(0.5)
-                    .foregroundColor(.white.opacity(0.85 * s.labelOpacity))
+                    .foregroundColor(Color.cwFg1.opacity(0.85 * s.labelOpacity))
                     .frame(width: Self.pillWidth, height: Self.pillHeight)
                     .offset(y: s.labelOffsetY)
             }
@@ -382,12 +462,12 @@ extension PillView {
 
             // Vertical centring inherited from ZStack(alignment: .leading).
             DownTriangle()
-                .fill(Color.white)
+                .fill(Color.cwFg1)
                 .frame(width: 18, height: 16)
                 .offset(x: InstallTimeline.triPinnedX)
 
-            Circle()
-                .fill(Color.white)
+            SolarSun()
+                .fill(Color.cwFg1)
                 .frame(width: 17, height: 17)
                 .offset(x: InstallTimeline.dotPushEndX)
 
@@ -403,15 +483,15 @@ extension PillView {
                 Text("compiling")
                     .font(.system(size: 12, weight: .regular))
                     .tracking(0.5)
-                    .foregroundColor(.white.opacity(breath))
+                    .foregroundColor(Color.cwFg1.opacity(breath))
                     .frame(width: Self.pillWidth, height: Self.pillHeight)
             }
         }
         .frame(width: Self.pillWidth, height: Self.pillHeight, alignment: .leading)
         .overlay(
             ProgressRim(fraction: rimFraction,
-                        accent: prefs.accent,
-                        accentSecondary: prefs.accentSecondary)
+                        accent: Color.cwAccent,
+                        accentSecondary: Color.cwAccentSecondary)
         )
     }
 
@@ -437,12 +517,12 @@ extension PillView {
             // than hardcoding 22 so the slide reads as smooth. Vertical
             // centring inherited from ZStack(alignment: .leading).
             DownTriangle()
-                .fill(Color.white)
+                .fill(Color.cwFg1)
                 .frame(width: 18, height: 16)
                 .offset(x: s.triangleX)
 
-            Circle()
-                .fill(Color.white)
+            SolarSun()
+                .fill(Color.cwFg1)
                 .frame(width: 17, height: 17)
                 .offset(x: s.dotX)
 
@@ -469,7 +549,7 @@ extension PillView {
                 Text("compiling")
                     .font(.system(size: 12, weight: .regular))
                     .tracking(0.5)
-                    .foregroundColor(.white.opacity(0.85 * s.labelOpacity))
+                    .foregroundColor(Color.cwFg1.opacity(0.85 * s.labelOpacity))
                     .frame(width: Self.pillWidth, height: Self.pillHeight)
                     .offset(y: s.labelOffsetY)
             }
@@ -481,8 +561,8 @@ extension PillView {
         // phase, so the outro simply dissolves it.
         .overlay(
             ProgressRim(fraction: 1.0,
-                        accent: prefs.accent,
-                        accentSecondary: prefs.accentSecondary)
+                        accent: Color.cwAccent,
+                        accentSecondary: Color.cwAccentSecondary)
                 .opacity(s.rimOpacity)
         )
         // Steady-state comet rim, igniting AFTER the progress rim has
@@ -492,8 +572,8 @@ extension PillView {
                           animating: true,
                           intensity: 0.85 * s.cometBrightness,
                           level: 0,
-                          accent: prefs.accent,
-                          accentSecondary: prefs.accentSecondary)
+                          accent: Color.cwAccent,
+                          accentSecondary: Color.cwAccentSecondary)
                 .opacity(s.cometOpacity)
         )
     }
@@ -632,31 +712,39 @@ private struct RimHighlights: View {
     /// divided by a different number. Single constant keeps the orbit
     /// continuous; we react to phase via `intensity` and `visible` instead.
     private static let loopDuration: Double = 4.4
+    var sampleTime: Double? = nil
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !animating)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            let angle = (t / Self.loopDuration * 360).truncatingRemainder(dividingBy: 360)
-            let levelBump = 0.30 * Double(min(max(level, 0), 1))
-
-            ZStack {
-                // 1. Outer halo (blurred stroke of the comet — bleeds beyond the rim)
-                Capsule(style: .continuous)
-                    .stroke(cometGradient(angle: angle), lineWidth: 4)
-                    .blur(radius: 5)
-                    .opacity(0.55 * (intensity + levelBump))
-
-                // 2. Static rim — 1pt subtle white edge always present while active
-                Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-
-                // 3. Comet highlight — crisp neon sliver that orbits the rim
-                Capsule(style: .continuous)
-                    .strokeBorder(cometGradient(angle: angle), lineWidth: 1.4)
+        if let sampleTime {
+            rim(at: sampleTime)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !animating)) { _ in
+                rim(at: CACurrentMediaTime())
             }
-            .opacity(visible ? 1 : 0)
-            .animation(.easeInOut(duration: 0.22), value: visible)
         }
+    }
+
+    @ViewBuilder private func rim(at t: Double) -> some View {
+        let angle = (t / Self.loopDuration * 360).truncatingRemainder(dividingBy: 360)
+        let levelBump = 0.30 * Double(min(max(level, 0), 1))
+
+        ZStack {
+            // 1. Outer halo (blurred stroke of the comet — bleeds beyond the rim)
+            Capsule(style: .continuous)
+                .stroke(cometGradient(angle: angle), lineWidth: 4)
+                .blur(radius: 5)
+                .opacity(0.55 * (intensity + levelBump))
+
+            // 2. Static rim — 1pt subtle white edge always present while active
+            Capsule(style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+
+            // 3. Comet highlight — crisp neon sliver that orbits the rim
+            Capsule(style: .continuous)
+                .strokeBorder(cometGradient(angle: angle), lineWidth: 1.4)
+        }
+        .opacity(visible ? 1 : 0)
+        .animation(.easeInOut(duration: 0.22), value: visible)
     }
 
     /// The conic gradient: a band of icy white + the user's accent + the

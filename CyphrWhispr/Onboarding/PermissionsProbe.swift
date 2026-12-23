@@ -105,7 +105,14 @@ final class PermissionsProbe: ObservableObject {
     /// Open System Settings → Privacy & Security → Accessibility. macOS does
     /// not allow apps to grant Accessibility programmatically, so this is the
     /// only path to flipping the checkbox.
+    ///
+    /// Ask macOS with the prompt option first. That call is what ADDS
+    /// CyphrWhispr to the Accessibility list on a fresh install; the startup
+    /// and hotkey paths no longer prompt (they caused repeated dialogs), so
+    /// without it the user found no CyphrWhispr entry to tick. This runs only
+    /// on an explicit button click, so it cannot repeat on its own.
     func openAccessibilitySystemSettings() {
+        _ = ClipboardPasteInjector.ensureAccessibilityTrusted(prompt: true)
         guard let url = URL(string:
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         else { return }

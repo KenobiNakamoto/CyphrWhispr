@@ -4,31 +4,13 @@ import Combine
 
 @MainActor
 final class PillWindowController {
-    /// Always `false` — cinematic spawn animation is permanently disabled
-    /// per user request ("the pill should just pop up in its final form,
-    /// not animate every session"). Kept as a `let` rather than ripped out
-    /// of `show()` to preserve the spawn-task scaffolding in case we ever
-    /// want to bring it back behind a setting. The install animation
-    /// (a separate code path) still plays exactly once on first-ever
-    /// launch, gated by `AppCoordinator.hasShownFirstInstallEver`.
-    private let spawnPending = false
-
-    /// Total panel size. Bigger than the visible pill (170×48) because PillView
-    /// pads itself so the drop shadow + rim halo can fully fade to alpha 0
-    /// before reaching the panel boundary. Bumped ~30% over the previous
-    /// 226×112 after a faint silhouette of the panel was still showing at the
-    /// shadow's fall-off.
-    /// Padding: 36 left/right/top, 48 bottom (extra for the y-offset shadow).
-    /// Panel = 170+72 × 48+84 = 242×132.
-    private static let pillSize = NSSize(width: 242, height: 132)
-    /// Distance of the *visible pill's* bottom edge from the bottom of the
-    /// screen. The panel itself sits lower because PillView adds 36pt of
-    /// bottom padding for shadow room; we subtract that when placing the
-    /// panel so the visible pill lands here regardless of padding changes.
+    private var lastSpeechLevelTime: TimeInterval = 0
+    private var presentation = 0
+    private var isHiding = false
+    private var sizeObservation: AnyCancellable?
     private static let bottomMargin: CGFloat = 80
-    /// Bottom inset inside PillView (panel origin → visible pill bottom).
-    /// Must mirror the bottom padding in PillView.body.
-    private static let pillBottomInset: CGFloat = 48
+    private static func bottomInset(_ size: NSSize) -> CGFloat { size.height * 48 / 132 }
+
     /// Distance in points within which the pill softly snaps to a guide.
     /// Larger value = "stickier" snap. 28 makes the centre-line feel magnetic.
     private static let snapThreshold: CGFloat = 28
@@ -39,16 +21,21 @@ final class PillWindowController {
     private let viewModel = PillViewModel()
 
     init() {
-        // Previously: subscribed to `.activeModelDidChange` to re-arm the
-        // cinematic spawn after every model switch. Removed because the
-        // spawn animation is permanently disabled (see `spawnPending`).
+        sizeObservation = PreferencesStore.shared.$pillSize.removeDuplicates().dropFirst()
+            .sink { [weak self] size in
+                guard let self, let panel = self.panel else { return }
+                let old = panel.frame
+                let new = size.panelSize
+                let anchor = Self.standardOrigin(old.origin, size: old.size)
+                var origin = Self.panelOrigin(anchor, size: new)
+                if let screen = panel.screen {
+                    origin = self.clamped(origin, into: screen.visibleFrame, panelSize: new)
+                }
+                panel.setFrame(NSRect(origin: origin, size: new), display: true)
+            }
     }
 
-    /// Fired when the cinematic spawn animation finishes (i.e. when the pill
-    /// has transitioned from `.spawning(...)` to `.armed`). AppCoordinator
-    /// registers a closure here to drain its audio buffer + start streaming.
-    /// On a non-spawn `show()` (subsequent presses in the same session), this
-    /// fires synchronously inside `show()` so the same code path always works.
+    /// The visual entrance runs independently of the audio readiness callback.
     var onSpawnComplete: (() -> Void)?
 
     /// Fired when the install **intro** animation finishes — i.e. the pill
@@ -74,69 +61,29 @@ final class PillWindowController {
     var viewModelForTesting: PillViewModel { viewModel }
 
     func show() {
-        // Defensive: if a previous spawn (cinematic OR install) is still
-        // running, cancel it cleanly so it doesn't overwrite the .armed
-        // phase below. show() is normally paired with hide() by the hotkey
-        // lifecycle, but double-press or other races can hit this — and a
-        // mid-install hotkey release on a different display would too.
+        presentation &+= 1
+        isHiding = false
+        let current = presentation
+        lastSpeechLevelTime = 0
         viewModel.cancelSpawn()
         viewModel.cancelInstall()
-
-        // Set the phase to the correct first frame BEFORE the panel becomes
-        // visible. Same flash-prevention rationale as showInstall(): without
-        // this, SwiftUI renders one frame at the previous phase (typically
-        // .idle from a freshly-created panel) before the spawn Task fires
-        // and updates the phase. See showInstall() for the full explanation.
-        if spawnPending {
-            viewModel.phase = .spawning(progress: 0)
-        } else {
-            viewModel.phase = .armed
-        }
-
         let panel = panel ?? makePanel()
         self.panel = panel
         panel.setFrameOrigin(targetOrigin(for: panel))
-        panel.alphaValue = 0
+        viewModel.beginRecording()
+        panel.alphaValue = 1
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
-            ctx.allowsImplicitAnimation = true
-            panel.animator().alphaValue = 1
-        }
-
-        if spawnPending {
-            // Dead branch — `spawnPending` is a `let false` constant. Kept
-            // only so the spawn-task scaffolding survives in case we want
-            // to bring the animation back behind a setting one day.
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let completed = await self.viewModel.playSpawn()
-                if completed {
-                    self.onSpawnComplete?()
-                }
-            }
-        } else {
-            // Phase already set to .armed above; just dispatch the callback
-            // async (matching the cinematic path) so AppCoordinator's
-            // callback can't re-enter PillWindowController synchronously
-            // inside show(). Both paths now have the same re-entrancy
-            // behaviour.
-            let cb = onSpawnComplete
-            Task { @MainActor in cb?() }
+        Task { @MainActor [weak self] in
+            guard let self, self.presentation == current else { return }
+            self.onSpawnComplete?()
         }
     }
 
-    /// Install-animation entry point. Called by AppCoordinator when the user
-    /// presses the hotkey while the model is still warming up
-    /// (`state == .loadingModel`). Plays the install intro animation, then
-    /// fires `onInstallIntroComplete` so the coordinator can start driving
-    /// `setInstallProgress(_:)` from the actual warm-up state.
-    ///
-    /// Does NOT consume the `spawnPending` flag — install and spawn are
-    /// distinct entry points. After the install outro completes, the next
-    /// press of the hotkey will play either a cinematic spawn (if pending)
-    /// or instant `.armed`, whichever the spawn-pending machinery dictates.
+    /// First-install choreography is separate from the everyday opening.
     func showInstall() {
+        isHiding = false
+        presentation &+= 1
+        let current = presentation
         // Defensive cancels — same rationale as show(): we might be hitting
         // this during a previous in-flight install (rapid model switch,
         // recovery from an error path) or a previous cinematic spawn.
@@ -167,7 +114,7 @@ final class PillWindowController {
         }
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.presentation == current else { return }
             // playInstallSpawn re-sets phase = .installSpawning(progress: 0)
             // and then drives it to 1.0 over `duration`. The redundant
             // re-set is harmless — SwiftUI dedupes Equatable @Published
@@ -177,7 +124,7 @@ final class PillWindowController {
             // Fire the callback only on uncancelled completion so the
             // coordinator doesn't start driving progress on a pill that
             // already moved on (e.g. early hotkey release).
-            if completed {
+            if completed, self.presentation == current {
                 self.onInstallIntroComplete?()
             }
         }
@@ -199,42 +146,51 @@ final class PillWindowController {
     /// have first set rim progress to 1.0 via `setInstallProgress(1.0)` so
     /// the rim is visually full when the outro begins fading it out.
     func playInstallOutro() {
+        let current = presentation
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.presentation == current else { return }
             let completed = await self.viewModel.playInstallOutro()
-            if completed {
+            if completed, self.presentation == current {
                 self.onInstallOutroComplete?()
             }
         }
     }
 
-    /// Spec calls for the pill to scale slightly down (1.0 → 0.97) and fade
-    /// out on completion. We do that here on the panel's contentView via a
-    /// CALayer transform in addition to fading alpha.
     func hide() {
         guard let panel else { return }
+        isHiding = true
+        presentation &+= 1
+        let current = presentation
         viewModel.cancelSpawn()    // safe no-op if no spawn in flight
         viewModel.cancelInstall()  // ditto for install intro / outro
-        viewModel.phase = .idle
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.22
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            self?.panel?.orderOut(nil)
-            self?.viewModel.level = 0
+            Task { @MainActor in
+                guard let self, self.presentation == current else { return }
+                self.panel?.orderOut(nil)
+                self.viewModel.phase = .idle
+                self.viewModel.level = 0
+            }
         })
     }
 
     func updateLevel(_ level: Float) {
-        viewModel.level = level
-        // Auto-promote .armed → .listening when audio rises above a tiny gate,
-        // and demote back when it falls. Threshold tuned by ear: 0.05 RMS is
-        // roughly "background room noise + speech onset," low enough to fire
-        // promptly but not so low that a fan triggers it.
-        if viewModel.phase == .armed && level > 0.05 {
-            viewModel.phase = .listening
-        } else if viewModel.phase == .listening && level < 0.02 {
+        // Finalization owns the thinking phase. Late microphone callbacks must
+        // not change its level or promote it back to listening.
+        guard viewModel.phase == .armed || viewModel.phase == .listening else { return }
+        guard !isHiding, level.isFinite else { return }
+        viewModel.level = min(1, max(0, level))
+        let now = ProcessInfo.processInfo.systemUptime
+        // Hysteresis is for session state only. The waveform uses a continuous
+        // envelope on both sides of this threshold.
+        if level > 0.16 {
+            lastSpeechLevelTime = now
+            if viewModel.phase != .listening { viewModel.phase = .listening }
+        } else if viewModel.phase == .listening && level < 0.08
+                    && now - lastSpeechLevelTime > 0.20 {
             viewModel.phase = .armed
         }
     }
@@ -246,9 +202,10 @@ final class PillWindowController {
     }
 
     private func makePanel() -> PillPanel {
-        let frame = NSRect(origin: .zero, size: Self.pillSize)
+        let frame = NSRect(origin: .zero, size: PreferencesStore.shared.pillSize.panelSize)
         let panel = PillPanel(contentRect: frame)
         let host = NSHostingView(rootView: PillView(viewModel: viewModel))
+        host.sizingOptions = []
         host.frame = frame
         host.autoresizingMask = [.width, .height]
         // Make the SwiftUI host fully transparent — without this, NSHostingView
@@ -263,7 +220,7 @@ final class PillWindowController {
     }
 
     private func makeContainer(host: NSHostingView<PillView>) -> NSView {
-        let container = DraggablePillView(frame: NSRect(origin: .zero, size: Self.pillSize))
+        let container = DraggablePillView(frame: NSRect(origin: .zero, size: PreferencesStore.shared.pillSize.panelSize))
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.clear.cgColor
         // Real-time soft-snap: while dragging, route every candidate position
@@ -297,9 +254,9 @@ final class PillWindowController {
         let frame = screen.visibleFrame
         return NSPoint(
             x: frame.midX - panelSize.width / 2,
-            // Place the panel so the *visible pill* (inset 36pt above the
+            // Place the panel so the *visible pill* (inset above the
             // panel's bottom edge for shadow room) sits at bottomMargin.
-            y: frame.minY + Self.bottomMargin - Self.pillBottomInset
+            y: frame.minY + Self.bottomMargin - Self.bottomInset(panelSize)
         )
     }
 
@@ -324,7 +281,7 @@ final class PillWindowController {
             x = centreX
         }
 
-        let bottomY = frame.minY + Self.bottomMargin - Self.pillBottomInset
+        let bottomY = frame.minY + Self.bottomMargin - Self.bottomInset(panelSize)
         if abs(y - bottomY) < Self.snapThreshold {
             y = bottomY
         }
@@ -352,16 +309,27 @@ final class PillWindowController {
         return nsNumber.map { "\($0.uint32Value)" } ?? "default"
     }
 
+    // Keep saved coordinates in the original 242×132 space. Scaling preserves
+    // the horizontal centre and the bottom edge of the visible capsule.
+    static func standardOrigin(_ point: NSPoint, size: NSSize) -> NSPoint {
+        NSPoint(x: point.x + (size.width - 242) / 2, y: point.y + bottomInset(size) - 48)
+    }
+
+    static func panelOrigin(_ point: NSPoint, size: NSSize) -> NSPoint {
+        NSPoint(x: point.x - (size.width - 242) / 2, y: point.y - bottomInset(size) + 48)
+    }
+
     private func savedOrigin(for screen: NSScreen) -> NSPoint? {
         let dict = UserDefaults.standard.dictionary(forKey: Self.positionKey) ?? [:]
         guard let raw = dict[screenKey(screen)] as? [String: CGFloat],
               let x = raw["x"], let y = raw["y"] else { return nil }
-        return NSPoint(x: x, y: y)
+        return Self.panelOrigin(NSPoint(x: x, y: y), size: PreferencesStore.shared.pillSize.panelSize)
     }
 
     private func persistOrigin(_ point: NSPoint, for screen: NSScreen) {
         var dict = UserDefaults.standard.dictionary(forKey: Self.positionKey) ?? [:]
-        dict[screenKey(screen)] = ["x": point.x, "y": point.y]
+        let standard = Self.standardOrigin(point, size: PreferencesStore.shared.pillSize.panelSize)
+        dict[screenKey(screen)] = ["x": standard.x, "y": standard.y]
         UserDefaults.standard.set(dict, forKey: Self.positionKey)
     }
 }

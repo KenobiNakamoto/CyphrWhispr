@@ -1,15 +1,6 @@
 import SwiftUI
 import AppKit
 
-/// Settings → Models. v2 glass redesign — one card listing installed +
-/// remote variants from `ModelInventory`, then a "Custom models" card
-/// with the import-folder action. Footer line shows the read-only models
-/// directory path.
-///
-/// The data layer (`ModelInventory` + `HardwareProfiler` +
-/// `ModelRecommender` + the `NSOpenPanel` import flow) is preserved
-/// verbatim from the previous file; only the row presentation has been
-/// re-skinned onto the new components.
 struct ModelsTabView: View {
     @EnvironmentObject private var prefs: PreferencesStore
     @StateObject private var manager = ModelInventory()
@@ -20,12 +11,6 @@ struct ModelsTabView: View {
     /// observe the store directly for the live percentage display.
     @ObservedObject private var downloads = ModelDownloadStore.shared
 
-    /// Toggled by the `[ EDIT ]` / `[ DONE ]` button in the Installed
-    /// card's header. While true, every downloaded-but-not-active row
-    /// trades its `[ › SWITCH ]` action button for a destructive
-    /// `[ ✕ DELETE ]` — the only place in Settings where rows turn
-    /// destructive, so we gate it behind an explicit mode flip rather
-    /// than offering a permanent trash icon.
     @State private var isEditing = false
 
     /// The row whose delete button was just tapped — the source of the
@@ -38,81 +23,37 @@ struct ModelsTabView: View {
 
     private let profile = HardwareProfiler.profile()
 
+    private func modelRows(_ rows: [ModelInventory.Row]) -> some View {
+        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            ModelRow3(row: row, recommendedID: ModelRecommender.recommend(for: profile).id,
+                      isActive: prefs.activeModelID == row.id, isLast: index == rows.count - 1,
+                      isEditing: isEditing, onSelect: { prefs.activeModelID = row.id },
+                      onRequestDelete: { rowPendingDeletion = row })
+        }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                SectionHead3(
-                    title: "Models",
-                    subtitle: "Apple-Silicon-accelerated Whisper variants. We picked one that fits your Mac on first launch — switch any time."
-                )
-
-                Card3(
-                    title: "Installed",
-                    meta: "\(manager.rows.count) variants",
-                    content: {
-                        ForEach(Array(manager.rows.enumerated()), id: \.element.id) { index, row in
-                            ModelRow3(
-                                row: row,
-                                recommendedID: ModelRecommender.recommend(for: profile).id,
-                                isActive: prefs.activeModelID == row.id,
-                                isLast: index == manager.rows.count - 1,
-                                isEditing: isEditing,
-                                onSelect: { prefs.activeModelID = row.id },
-                                onRequestDelete: { rowPendingDeletion = row }
-                            )
-                        }
-                    },
-                    headerTrailing: {
-                        // The Edit/Done toggle. Renders as a small
-                        // bracketed glass button matching the bracketed
-                        // action buttons inside the rows — visual
-                        // consistency over a system-style "Edit" link.
-                        // `.ghost` variant gives a subtle translucent
-                        // chip that reads as a control without
-                        // competing with the row-level primary buttons.
-                        CWButton(
-                            title: isEditing ? "Done" : "Edit",
-                            variant: isEditing ? .primary : .ghost,
-                            indicator: .none
-                        ) {
-                            // Toggle in place. If the user closes Edit
-                            // mode mid-confirmation, the alert closes
-                            // too — leaving a dangling alert with no
-                            // affordance back into edit mode would feel
-                            // broken.
-                            isEditing.toggle()
-                            if !isEditing { rowPendingDeletion = nil }
-                        }
-                    }
-                )
-
-                Card3(title: "Custom models") {
-                    Row3(label: "Import",
-                         sub: "Drop any converted Core ML Whisper bundle into ~/Library/Application Support/CyphrWhispr/models/ — it shows up here marked CUSTOM.",
-                         isLast: true) {
-                        CWButton(title: "Import…",
-                                 variant: .primary,
-                                 indicator: .glyph("+")) {
-                            manager.importCustomModel()
-                        }
+        SolarPage(title: "Models", subtitle: "Choose a speech model. Larger models take more disk space.") {
+            let installed = manager.rows.filter(\.isDownloaded)
+            let available = manager.rows.filter { !$0.isDownloaded }
+            if !installed.isEmpty {
+                Card3(title: "Installed", meta: String(installed.count)) {
+                    modelRows(installed)
+                } headerTrailing: {
+                    CWButton(title: isEditing ? "Done" : "Edit", variant: isEditing ? .primary : .ghost) {
+                        isEditing.toggle()
+                        rowPendingDeletion = nil
                     }
                 }
-
-                HStack(spacing: 0) {
-                    Spacer()
-                    Text(AppSupportPaths.modelsRoot.path.replacingOccurrences(
-                        of: NSHomeDirectory(), with: "~"))
-                        .font(CWFont.mono(size: CWFont.s11, weight: .regular))
-                        .foregroundColor(.cwFg3)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .padding(.top, 4)
             }
-            .padding(.horizontal, 30)
-            .padding(.top, 26)
-            .padding(.bottom, 36)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if !available.isEmpty {
+                Card3(title: "Available", meta: "Downloads become active") { modelRows(available) }
+            }
+            Card3(title: "Custom models") {
+                Row3(label: "Import a model", sub: "Choose a converted Core ML Whisper bundle.", isLast: true) {
+                    CWButton(title: "Import…", variant: .ghost) { manager.importCustomModel() }
+                }
+            }
         }
         .onAppear { manager.refresh() }
         // Re-scan disk the moment a download finishes (currentModelID
@@ -161,12 +102,7 @@ struct ModelsTabView: View {
 
 // MARK: - Model row
 
-/// One row inside the "Installed" card. Title + state token on the top
-/// line; size · speed-hint · suffix on the metadata line. Tap anywhere
-/// in the row (or the trailing action button) to make it active /
-/// download / etc. — matches the existing production tap-to-switch
-/// behaviour. Active row gets a left-edge accent bar and a soft accent
-/// wash background.
+/// Downloads and model changes require the explicit action button.
 private struct ModelRow3: View {
     let row: ModelInventory.Row
     let recommendedID: String
@@ -202,14 +138,14 @@ private struct ModelRow3: View {
                 metadataLine
             }
             Spacer(minLength: 14)
-            actionButton
+            actionButton.fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
         .background(rowBackground)
         .overlay(alignment: .leading) {
             if isActive {
-                Rectangle().fill(prefs.accent).frame(width: 3)
+                Rectangle().fill(Color.cwAccent).frame(width: 3)
             }
         }
         .overlay(alignment: .bottom) {
@@ -222,7 +158,6 @@ private struct ModelRow3: View {
         // on the row body are intentionally inert — clicking should not
         // promote a model to active when the user's intent is deletion.
         // The dedicated `[ ✕ DELETE ]` button is the only affordance.
-        .onTapGesture { if !isEditing { onSelect() } }
         .onHover { hovering = $0 }
         // Right-click context menu is kept as a power-user shortcut for
         // "Remove download" — same destructive action, same active-model
@@ -241,8 +176,8 @@ private struct ModelRow3: View {
 
     @ViewBuilder private var rowBackground: some View {
         if isActive {
-            LinearGradient(colors: [prefs.accent.opacity(0.12),
-                                    prefs.accent.opacity(0.04)],
+            LinearGradient(colors: [Color.cwAccent.opacity(0.12),
+                                    Color.cwAccent.opacity(0.04)],
                            startPoint: .top, endPoint: .bottom)
         } else if hovering {
             Color.white.opacity(0.04)
@@ -258,7 +193,7 @@ private struct ModelRow3: View {
     private var titleLine: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(row.displayName)
-                .font(CWFont.mono(size: CWFont.s13, weight: .medium))
+                .font(CWFont.body(size: CWFont.s13, weight: .medium))
                 .foregroundColor(.cwFg1)
             stateToken
             if row.isCustom {
@@ -268,31 +203,16 @@ private struct ModelRow3: View {
     }
 
     @ViewBuilder private var stateToken: some View {
-        if isActive {
-            CWToken(text: "active",
-                    variant: .active,
-                    indicator: .block,
-                    live: true)
-        } else if !row.isDownloaded {
-            CWToken(text: "not installed",
-                    variant: .missing,
-                    indicator: .hollow)
-        } else if row.id == recommendedID {
-            CWToken(text: "recommended",
-                    variant: .recommended,
-                    indicator: .glyph("▲"))
-        } else {
-            CWToken(text: "downloaded",
-                    variant: .downloaded,
-                    indicator: .glyph("↓"))
+        if row.isDownloaded && !isActive && row.id == recommendedID {
+            CWToken(text: "Recommended", variant: .recommended)
         }
     }
 
     private var metadataLine: some View {
         Text(metadataText)
-            .font(CWFont.mono(size: CWFont.s11, weight: .regular))
-            .foregroundColor(.cwFg3)
-            .lineLimit(1)
+            .font(CWFont.body(size: CWFont.s11, weight: .regular))
+            .foregroundColor(.cwFg2)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var metadataText: String {
@@ -307,7 +227,7 @@ private struct ModelRow3: View {
         if let speed = row.speedHint, !speed.isEmpty {
             parts.append(speed)
         }
-        if row.id == recommendedID {
+        if row.id == recommendedID && (!row.isDownloaded || isActive) {
             parts.append("Recommended for this Mac")
         } else if Self.bundledFallbackIDs.contains(row.id) {
             parts.append("Bundled fallback")
@@ -332,8 +252,10 @@ private struct ModelRow3: View {
         // by a delete button (it's not yet on disk to delete anyway).
         if downloads.currentModelID == row.id {
             let percent = Int((downloads.fraction * 100).rounded())
-            CWButton(title: "\(percent)% Downloaded",
-                     variant: .ghost) { }
+            HStack {
+                ProgressView(value: downloads.fraction).frame(width: 72)
+                Text("\(percent)%").font(CWFont.mono(size: 12))
+            }
         } else if isEditing && row.isDownloaded && !isActive {
             // Edit mode + this variant has bytes on disk + not the active
             // pipeline → the delete button is the only thing that makes
@@ -345,8 +267,8 @@ private struct ModelRow3: View {
                      indicator: .glyph("✕")) {
                 onRequestDelete()
             }
-        } else if isActive {
-            CWButton(title: "In use", variant: .ghost) { }
+        } else if isActive && row.isDownloaded {
+            CWToken(text: "In use", variant: .active, indicator: .block)
         } else if !row.isDownloaded {
             CWButton(title: "Download",
                      variant: .ghost,

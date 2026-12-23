@@ -25,6 +25,7 @@ final class OnboardingWindowController {
     /// Show (or bring to front) the onboarding window.
     func show() {
         if let window {
+            if window.isMiniaturized { window.deminiaturize(nil) }
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             return
@@ -41,13 +42,14 @@ final class OnboardingWindowController {
         // No `.resizable` / `.miniaturizable`: onboarding is a one-page pane
         // sized for its content; only the close button is active.
         window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.isReleasedWhenClosed = false
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(SettingsDesign.pageBackground)
         window.isMovableByWindowBackground = true
-        window.setContentSize(NSSize(width: 520, height: 640))
+        window.setContentSize(NSSize(width: 610, height: 680))
         window.center()
 
         // Mark onboarding complete on close so the auto-open path doesn't

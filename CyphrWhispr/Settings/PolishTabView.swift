@@ -34,22 +34,9 @@ struct PolishTabView: View {
     private let prober: TranscriptionCleaner = FoundationModelsCleaner()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                SectionHead3(
-                    title: "Polish",
-                    subtitle: "Rewrite each dictation with Apple Intelligence — on-device — "
-                        + "before the text lands at your cursor. Fixes fillers, "
-                        + "punctuation and capitalisation; never changes your meaning."
-                )
-
-                engineCard
-                promptCard
-            }
-            .padding(.horizontal, 30)
-            .padding(.top, 26)
-            .padding(.bottom, 36)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        SolarPage(title: "Text cleanup", subtitle: "Remove filler words and fix punctuation before pasting.") {
+            engineCard
+            promptCard
         }
         .task(id: prefs.polishEnabled) { await refreshAvailability() }
         .onAppear { seedDraft() }
@@ -63,9 +50,9 @@ struct PolishTabView: View {
 
     private var engineCard: some View {
         Card3(title: "Apple Intelligence", meta: "on-device") {
-            Row3(label: "Polish transcripts",
-                 sub: "Run the on-device language model over every dictation before it is typed.") {
-                Toggle3(isOn: $prefs.polishEnabled)
+            Row3(label: "Clean up transcripts",
+                 sub: "Apply your instructions to each dictation on this Mac.") {
+                Toggle3(isOn: $prefs.polishEnabled, label: "Clean up transcripts")
             }
             Row3(label: "Availability",
                  sub: displayedAvailability.explainer,
@@ -131,7 +118,7 @@ struct PolishTabView: View {
     private var promptDisplay: some View {
         ScrollView(.vertical, showsIndicators: true) {
             Text(CleanupPrompt.defaultPrompt)
-                .font(CWFont.mono(size: CWFont.s12, weight: .regular))
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
                 .foregroundColor(.cwFg2)
                 .lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -149,7 +136,7 @@ struct PolishTabView: View {
         ZStack(alignment: .topLeading) {
             promptBox(focused: true)
             TextEditor(text: $draftPrompt)
-                .font(CWFont.mono(size: CWFont.s12, weight: .regular))
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
                 .foregroundColor(.cwFg1)
                 .scrollContentBackground(.hidden)
                 .padding(8)
@@ -162,7 +149,7 @@ struct PolishTabView: View {
             .fill(Color.black.opacity(0.22))
             .overlay(
                 RoundedRectangle(cornerRadius: CWRadius.md, style: .continuous)
-                    .stroke(focused ? prefs.accent.opacity(0.40) : Color.cwBorder,
+                    .stroke(focused ? Color.cwAccent.opacity(0.40) : Color.cwBorder,
                             lineWidth: 1)
             )
     }
@@ -190,7 +177,7 @@ struct PolishTabView: View {
                     + "keeps using the previously saved prompt.")
             } else {
                 Spacer()
-                CWButton(title: "Customise prompt",
+                CWButton(title: "Edit instructions",
                          variant: .primary,
                          indicator: .glyph("›")) {
                     prefs.enablePolishCustomPrompt()

@@ -3,16 +3,15 @@ import Foundation
 /// Persistent list of the last ~10 ad-hoc file transcriptions.
 ///
 /// The recents *list* lives in `UserDefaults` (JSON-encoded) and carries
-/// metadata only — filename, source URL, timestamp, outcome summary. The
-/// transcript text itself is kept out of UserDefaults (a long podcast
-/// transcript is large) and stored alongside, one JSON per entry, in the
-/// `TranscriptArchive` folder keyed by the entry's UUID. This store owns that
-/// archive's lifecycle: it writes an archive when recording a successful entry
-/// and deletes the file whenever the entry is dropped, so the two never drift.
+/// metadata only — filename, source URL, timestamp, outcome summary — never
+/// transcript text. The text is saved through `TranscriptArchive` inside the
+/// encrypted History vault, keyed by the entry's UUID, and only while History
+/// is on. This store owns that archive's lifecycle: it saves when recording a
+/// successful entry and deletes whenever the entry is dropped.
 ///
-/// Reopening a `.done` entry loads its archived transcript instantly (no
-/// re-run of the audio). A `.failed` entry — or a legacy entry recorded before
-/// archiving shipped — has no archive, so reopening it falls back to
+/// Reopening a `.done` entry loads its saved transcript instantly (no re-run
+/// of the audio). A `.failed` entry — or one recorded while History was off —
+/// has no saved transcript, so reopening it falls back to
 /// re-transcribing from the source URL on disk; if the file moved or was
 /// deleted, the result window surfaces a normal "no audio decoded" error.
 ///
@@ -81,8 +80,8 @@ final class RecentTranscriptionsStore: ObservableObject {
     /// entry that has no archive. The Transcribe tab's "Reopen" uses this to
     /// show the saved transcript instantly, falling back to re-transcribing the
     /// source file only when it returns `nil`.
-    func archivedTranscript(for entry: Entry) -> FileTranscript? {
-        TranscriptArchive.load(id: entry.id)
+    func archivedTranscript(for entry: Entry) async -> FileTranscript? {
+        await TranscriptArchive.load(id: entry.id)
     }
 
     /// Record a failure for a file we couldn't transcribe. Same surface

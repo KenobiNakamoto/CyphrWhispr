@@ -1,133 +1,103 @@
 import SwiftUI
+import KeyboardShortcuts
 
-/// Settings → Customization. v2 glass redesign — the user-controlled
-/// surface for the accent picker. Tweaks here ripple through every
-/// accent-using view via `PreferencesStore.accent`.
-///
-/// Two cards:
-///   1. A pill-preview stage hosting the **real** production `PillView`
-///      driven by a local `PillViewModel` pinned to `.listening`. That
-///      means visual changes to the pill (rim, waveform, glyph layout,
-///      shadows) only need to happen in `PillView.swift` — they
-///      automatically show up here too. The viewmodel reads
-///      `PreferencesStore.shared` (same singleton injected as the
-///      Settings environment object), so picking a new accent retints
-///      the comet rim in real time.
-///   2. An accent-picker card with the six curated presets + a custom
-///      hex picker (macOS-only).
 struct CustomizationTabView: View {
     @EnvironmentObject private var prefs: PreferencesStore
-
-    /// Production pill viewmodel held by the customization preview.
-    /// `@StateObject` so it survives view re-evaluations during accent
-    /// changes (without this the comet rim's TimelineView phase would
-    /// reset on every preference write). Pinned to `.listening` with a
-    /// static-ish level so the waveform reads as alive — WaveformView's
-    /// `.listening` branch drives per-bar jitter from `TimelineView`
-    /// regardless of the level value, so the bars twitch even without
-    /// real audio input.
+    @Environment(\.accessibilityReduceMotion) private var systemReduced
     @StateObject private var previewPill = PillViewModel()
+    @ObservedObject private var velvet = VelvetStore.shared
+    @State private var replay = 0
+    @State private var previewState = PreviewState.listening
 
-    /// Maps the current `prefs.accentHex` back to one of the curated
-    /// preset names (case-insensitive). Falls back to "Custom" when the
-    /// user has picked a non-preset hex via `HexPicker3`.
-    private var accentName: String {
-        AccentPreset.presets
-            .first { $0.hex.caseInsensitiveCompare(prefs.accentHex) == .orderedSame }?
-            .name
-            ?? "Custom"
+    private enum PreviewState: String, CaseIterable {
+        case listening = "Listening", pause = "Pause", finishing = "Finishing"
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                SectionHead3(
-                    title: "Customization",
-                    subtitle: "Tweak the pill's accent and preview the change live above. The whole app — comet rim, focus glows, badges — retints to match."
-                )
-
-                Card3 {
-                    pillPreviewStage
-                }
-
-                Card3(title: "Accent colour", meta: prefs.accentHex.uppercased()) {
-                    Row3(label: "Preset",
-                         sub: "The pill's comet rim, focus glows, badges, and selection states all read from a single accent token.") {
-                        HStack(spacing: 10) {
-                            ForEach(AccentPreset.presets) { p in
-                                Swatch3(preset: p, accentHex: $prefs.accentHex)
-                            }
+        SolarPage(title: "Dictation pill", subtitle: "See how the pill responds to your voice.") {
+            stage.padding(.bottom, CWSpace.inset)
+            Row3(label: "Pill size", sub: "Drag the pill during dictation to move it.") {
+                Segmented3(value: $prefs.pillSize, options: PreferencesStore.PillSize.allCases.map {
+                    ($0, $0.rawValue.capitalized)
+                })
+            }
+            Row3(label: "Preview state", sub: "Simulated audio only.") {
+                Segmented3(value: $previewState, options: PreviewState.allCases.map { ($0, $0.rawValue) })
+            }
+            Row3(label: "Motion", sub: systemReduced ? "Reduce Motion is on in macOS." : "Keep the status visible with less movement.") {
+                Segmented3(value: Binding(get: { systemReduced || prefs.reducePillMotion },
+                                          set: { prefs.reducePillMotion = $0 }),
+                           options: [(false, "Full"), (true, "Reduced")])
+                    .disabled(systemReduced)
+            }
+            Row3(label: "Pill style", sub: styleHint) {
+                Segmented3(value: Binding(get: { velvet.unavailable ? .classic : prefs.pillStyle },
+                                          set: { prefs.pillStyle = $0 }),
+                           options: PreferencesStore.PillStyle.allCases.map { ($0, $0.title) })
+                    .disabled(velvet.unavailable)
+            }
+            if prefs.pillStyle == .classic || velvet.unavailable {
+                Row3(label: "Classic rim", sub: "Pick a colour or enter a hex code.") {
+                    HStack(spacing: CWSpace.inset) {
+                        ForEach(AccentPreset.presets) { preset in
+                            Swatch3(preset: preset, accentHex: $prefs.accentHex).accessibilityLabel(preset.name)
                         }
-                    }
-                    #if os(macOS)
-                    Row3(label: "Custom",
-                         sub: "Pick any hex — the comet gradient and accent-secondary derive automatically.",
-                         isLast: true) {
                         HexPicker3(hex: $prefs.accentHex)
                     }
-                    #endif
                 }
             }
-            .padding(.horizontal, 30)
-            .padding(.top, 26)
-            .padding(.bottom, 36)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Text(KeyboardShortcuts.getShortcut(for: .toggleDictation)?.description ?? "No shortcut")
+                Text("  /  \(prefs.activationMode.displayName)")
+                Spacer()
+                Text(prefs.activeModelName)
+            }
+            .font(CWFont.mono(size: 12)).foregroundColor(.cwFg2).padding(.top, CWSpace.heading)
         }
     }
 
-    // MARK: - Pill preview
+    private var styleHint: String {
+        if velvet.unavailable { return "Metal is unavailable. Showing Classic." }
+        return prefs.pillStyle == .classic ? "Black capsule with a custom rim." : "Liquid light and a golden rim."
+    }
 
-    /// Stage that hosts the pill preview, a radial accent glow behind it,
-    /// and a tracked-out caption row underneath.
-    private var pillPreviewStage: some View {
+    private var stage: some View {
         ZStack {
-            // Floor + glow
-            Rectangle()
-                .fill(
-                    RadialGradient(
-                        colors: [prefs.accent.opacity(0.22), .clear],
-                        center: .center, startRadius: 0, endRadius: 240
-                    )
-                )
-            Rectangle()
-                .fill(
-                    LinearGradient(colors: [.clear, .black.opacity(0.45)],
-                                   startPoint: .top, endPoint: .bottom)
-                )
-
-            VStack(spacing: 18) {
-                // Production pill — same code path as the live menu-bar
-                // pill, just driven by a local viewmodel. PillView applies
-                // its own 36/36/48/36 padding for shadow bleed; the stage
-                // is already minHeight=200 so it fits comfortably.
-                PillView(viewModel: previewPill)
-                    .onAppear {
-                        previewPill.phase = .listening
-                        previewPill.level = 0.55
+            SolarBackdrop()
+            PillView(viewModel: previewPill, prefs: prefs)
+                .accessibilityHidden(true)
+                .task(id: "\(replay)-\(previewState.rawValue)") {
+                    previewPill.beginRecording(firstWave: (replay % 8) * 3)
+                    switch previewState {
+                    case .finishing: previewPill.phase = .processing
+                    case .pause: previewPill.level = 0
+                    case .listening:
+                        let samples: [Float] = [0, 0.62, 0.94, 0.47, 0.76, 0.32, 0, 0, 0, 0, 0.72, 0.98, 0.56, 0]
+                        do {
+                            for n in 0..<60 {
+                                try await Task.sleep(for: .milliseconds(140))
+                                previewPill.level = samples[n % samples.count]
+                            }
+                            previewPill.phase = .processing
+                            try await Task.sleep(for: .seconds(VelvetFrame.passDuration))
+                        } catch { return }
+                        previewPill.phase = .idle
                     }
-
-                HStack(spacing: 8) {
-                    Text("THE PILL")
-                    dot
-                    Text("LISTENING").foregroundColor(prefs.accent)
-                    dot
-                    Text(accentName.uppercased())
                 }
-                .font(CWFont.mono(size: CWFont.s10, weight: .medium))
-                .tracking(1.6)
-                .foregroundColor(.cwFg3)
-            }
-            .padding(.vertical, 32)
         }
-        .frame(maxWidth: .infinity, minHeight: 200)
-    }
-
-    private var dot: some View {
-        Circle().fill(Color.cwFg3).frame(width: 3, height: 3)
+        .frame(maxWidth: .infinity).frame(height: SettingsDesign.previewHeight)
+        .overlay(alignment: .topLeading) {
+            Text("CW / 01  ·  PREVIEW").tracking(0.7).padding(CWSpace.s4)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            Button { replay &+= 1 } label: {
+                Label("Replay", systemImage: "arrow.counterclockwise")
+                    .padding(.horizontal, CWSpace.inset).padding(.vertical, CWSpace.tight)
+                    .background(Color.cwBg.opacity(0.78), in: Capsule())
+            }
+            .buttonStyle(.plain).padding(CWSpace.s3)
+        }
+        .font(CWFont.mono(size: 11, weight: .medium)).foregroundStyle(Color.cwFg1)
+        .clipShape(RoundedRectangle(cornerRadius: CWRadius.banner))
     }
 }
-
-// The pill preview is rendered by the production `PillView`
-// (CyphrWhispr/PillWindow/PillView.swift) — no separate stand-in lives
-// here any more. Visual changes only need to happen in `PillView` and
-// they automatically propagate to this preview.

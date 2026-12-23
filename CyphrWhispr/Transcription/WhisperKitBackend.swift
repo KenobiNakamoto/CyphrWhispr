@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import WhisperKit
 
@@ -33,6 +34,8 @@ actor WhisperKitBackend: WhisperEngine {
     private var modelName: String
     private let partialIntervalNanos: UInt64
     private var pipe: WhisperKit?
+    private var loadTask: Task<WhisperKit, Error>?
+    private var loadGeneration = UUID()
     private var samples: [Float] = []
     private var continuation: AsyncStream<TranscriptUpdate>.Continuation?
     private var partialTask: Task<Void, Never>?
@@ -41,6 +44,9 @@ actor WhisperKitBackend: WhisperEngine {
     /// Their audio has been dropped from `samples`, so partials only ever
     /// re-transcribe the remaining tail. Reset on `startStream` and consumed by
     /// `finishStream`.
+    private var streamID = UUID()
+    private var streamOpen = false
+
     private var committedText: String = ""
 
     // MARK: - Language preference
@@ -52,6 +58,7 @@ actor WhisperKitBackend: WhisperEngine {
     /// brand-new install with the bundled `.en` model behaves identically
     /// to before this feature shipped.
     private var requestedLanguageCode: String = "en"
+    private var sessionLanguageCode: String = "en"
 
     /// Once the auto-detect path runs against a stream's first transcribe,
     /// we lock the detected code here for the rest of the session — every
@@ -100,30 +107,47 @@ actor WhisperKitBackend: WhisperEngine {
     }
 
     func warmUp() async throws {
-        if pipe != nil { return }
-        try await load(modelName: modelName)
+        try await loadModel(named: modelName)
     }
 
-    /// Tear down the current pipeline and load a new variant. Used when the
-    /// user picks a different model in Settings. We cancel any in-flight stream
-    /// first so we don't crash mid-transcription.
     func loadModel(named id: String) async throws {
-        // If we're already on this model and it's loaded, no work needed.
+        try Task.checkCancellation()
         if id == modelName, pipe != nil { return }
-
-        partialTask?.cancel()
-        partialTask = nil
-        continuation?.finish()
-        continuation = nil
-        samples.removeAll(keepingCapacity: false)
-
-        // Drop the old pipeline so its Core ML resources are released before we
-        // page in the next one. Otherwise we briefly hold both in memory and
-        // 8 GB Macs OOM-kill us.
-        pipe = nil
-
-        try await load(modelName: id)
-        modelName = id
+        if id != modelName {
+            loadTask?.cancel()
+            loadTask = nil
+            modelName = id
+            pipe = nil
+        }
+        if loadTask == nil {
+            streamID = UUID()
+            streamOpen = false
+            let previous = partialTask
+            previous?.cancel()
+            partialTask = nil
+            continuation?.finish()
+            continuation = nil
+            samples.removeAll(keepingCapacity: false)
+            committedText = ""
+            loadGeneration = UUID()
+            loadTask = Task {
+                await previous?.value
+                try Task.checkCancellation()
+                return try await self.load(modelName: id)
+            }
+        }
+        let generation = loadGeneration
+        let task = loadTask!
+        do {
+            let loaded = try await task.value
+            guard generation == loadGeneration, id == modelName else { throw CancellationError() }
+            pipe = loaded
+            loadTask = nil
+            try Task.checkCancellation()
+        } catch {
+            if generation == loadGeneration { loadTask = nil }
+            throw error
+        }
     }
 
     /// Build a WhisperKit pipeline for the given variant. Pulls models into our
@@ -146,7 +170,7 @@ actor WhisperKitBackend: WhisperEngine {
     /// When the variant IS cached, we skip phase 1 entirely and just hand
     /// the path to `WhisperKitConfig` (with `download: false` as a belt-and-
     /// braces guard against accidental re-fetch).
-    private func load(modelName: String) async throws {
+    private func load(modelName: String) async throws -> WhisperKit {
         let localFolder: String
         if AppSupportPaths.isModelDownloaded(modelName) {
             localFolder = AppSupportPaths.modelURL(for: modelName).path
@@ -188,7 +212,10 @@ actor WhisperKitBackend: WhisperEngine {
                 // accidentally trigger a no-progress download here.
                 download: false
             )
-            pipe = try await WhisperKit(config)
+            try Task.checkCancellation()
+            let loaded = try await WhisperKit(config)
+            try Task.checkCancellation()
+            return loaded
         } catch {
             throw WhisperBackendError.modelLoadFailed(error)
         }
@@ -225,9 +252,24 @@ actor WhisperKitBackend: WhisperEngine {
         requestedLanguageCode = code
     }
 
-    func startStream() -> AsyncStream<TranscriptUpdate> {
+    func cancelStream() {
+        streamID = UUID()
+        streamOpen = false
         partialTask?.cancel()
         partialTask = nil
+        continuation?.finish()
+        continuation = nil
+        samples.removeAll(keepingCapacity: false)
+        committedText = ""
+    }
+
+    func startStream() -> AsyncStream<TranscriptUpdate> {
+        streamID = UUID()
+        streamOpen = true
+        sessionLanguageCode = requestedLanguageCode
+        partialTask?.cancel()
+        partialTask = nil
+        continuation?.finish()
         samples.removeAll(keepingCapacity: true)
         committedText = ""
         // Fresh session = fresh language detection. If the user is in auto
@@ -250,6 +292,7 @@ actor WhisperKitBackend: WhisperEngine {
     }
 
     func append(samples newSamples: [Float]) {
+        guard streamOpen else { return }
         samples.append(contentsOf: newSamples)
     }
 
@@ -257,7 +300,7 @@ actor WhisperKitBackend: WhisperEngine {
 
     /// Build `DecodingOptions` for the current call. Three cases:
     ///
-    ///   1. **Forced language** (`requestedLanguageCode != "auto"`): pin
+    ///   1. **Forced language** (`sessionLanguageCode != "auto"`): pin
     ///      `language` to the user's choice. `detectLanguage = false` and
     ///      `usePrefillPrompt = true` so Whisper skips the LID head and
     ///      decodes immediately with the language token prefilled.
@@ -302,10 +345,10 @@ actor WhisperKitBackend: WhisperEngine {
     /// phrase. Per-phrase mode just resets the lock more aggressively
     /// (after each commit, in `emitPartial`).
     private func effectivePinnedLanguage() -> String? {
-        if Self.isAutoMode(requestedLanguageCode) {
+        if Self.isAutoMode(sessionLanguageCode) {
             return sessionLockedLanguage
         }
-        return requestedLanguageCode
+        return sessionLanguageCode
     }
 
     /// After an auto-mode detection transcribe returns, capture the language
@@ -313,7 +356,7 @@ actor WhisperKitBackend: WhisperEngine {
     /// faster prefill path. Idempotent — only sets the lock if we're in
     /// auto mode and haven't locked yet.
     private func lockSessionLanguage(from results: [TranscriptionResult]) {
-        guard Self.isAutoMode(requestedLanguageCode),
+        guard Self.isAutoMode(sessionLanguageCode),
               sessionLockedLanguage == nil else { return }
         // TranscriptionResult.language is the detected code (when LID ran)
         // or the requested language (when prefilled). Take the first
@@ -332,12 +375,20 @@ actor WhisperKitBackend: WhisperEngine {
     }
 
     func finishStream() async throws -> String {
-        partialTask?.cancel()
+        let id = streamID
+        streamOpen = false
+        let pendingPartial = partialTask
+        pendingPartial?.cancel()
         partialTask = nil
+        // Cancellation is cooperative. Wait for the current inference to exit
+        // before running final inference against the same Core ML pipeline.
+        await pendingPartial?.value
+        try Task.checkCancellation()
+        guard streamID == id else { throw CancellationError() }
 
         guard let pipe else { throw WhisperBackendError.notWarmedUp }
 
-        let tail = samples
+        let tail = DictationAudio.forDecoding(samples, final: true)
         samples.removeAll(keepingCapacity: true)
         let priorCommitted = committedText
         committedText = ""
@@ -369,9 +420,12 @@ actor WhisperKitBackend: WhisperEngine {
             // `startStream()`, so the locking here only matters if the
             // result text is the only thing we'd emit. Locking is
             // harmless either way.
+            try Task.checkCancellation()
+            guard streamID == id else { throw CancellationError() }
             lockSessionLanguage(from: results)
             tailText = Self.combine(results: results)
         } catch {
+            guard streamID == id else { throw CancellationError() }
             continuation?.finish()
             continuation = nil
             throw error
@@ -384,12 +438,23 @@ actor WhisperKitBackend: WhisperEngine {
 
     private func emitPartial() async {
         guard let pipe else { return }
-        guard !samples.isEmpty else { return }
-        let snapshot = samples
+        guard streamOpen, !samples.isEmpty else { return }
+        let capturedCount = samples.count
+        let snapshot = DictationAudio.forDecoding(samples)
+        guard !snapshot.isEmpty else {
+            // Bound long silent stretches, but keep the lead-in to a word
+            // that may only have started in the last microphone buffer.
+            if samples.count > 8000 { samples.removeFirst(samples.count - 8000) }
+            return
+        }
+        guard snapshot.count > Int(Self.sampleRateHz) else { return }
         do {
             let options = currentDecodeOptions()
             let results = try await pipe.transcribe(audioArray: snapshot,
                                                     decodeOptions: options)
+            // A cancelled inference can still return successfully. It must not
+            // mutate a finalizing session or publish into a newer stream.
+            guard !Task.isCancelled else { return }
             // If we just ran auto-detection, lock the result so subsequent
             // partials use the faster prefilled path. No-op when not in
             // auto mode or when already locked.
@@ -401,7 +466,9 @@ actor WhisperKitBackend: WhisperEngine {
             // is meaningfully long (avoids over-committing tiny early
             // utterances) and only segments that fully ended before the
             // trailing live window.
-            let bufferDurationSec = TimeInterval(snapshot.count) / Self.sampleRateHz
+            // The quiet time trimmed from inference still counts when deciding
+            // whether a segment is old enough to commit.
+            let bufferDurationSec = TimeInterval(capturedCount) / Self.sampleRateHz
             var newCommittedSegs: [TranscriptionSegment] = []
             var stillLiveSegs: [TranscriptionSegment] = []
             if bufferDurationSec >= Self.commitMinBufferSec {
@@ -426,8 +493,13 @@ actor WhisperKitBackend: WhisperEngine {
             // which is still a valid prefix of the current array because we
             // only ever append at the tail.
             if let lastCommitted = newCommittedSegs.last {
-                let committedSampleCount = Int(Double(lastCommitted.end) * Self.sampleRateHz)
-                if committedSampleCount > 0 && committedSampleCount <= samples.count {
+                // Never consume audio that arrived while inference was running.
+                let committedSampleCount = DictationAudio.committedCount(
+                    timestamp: Int(Double(lastCommitted.end) * Self.sampleRateHz),
+                    decoded: snapshot.count, captured: capturedCount,
+                    hasLiveSegments: !stillLiveSegs.isEmpty
+                )
+                if committedSampleCount > 0 {
                     samples.removeFirst(committedSampleCount)
                 }
                 let newText = Self.combineSegments(newCommittedSegs)
@@ -442,7 +514,7 @@ actor WhisperKitBackend: WhisperEngine {
                 // "Hola [pause] Hello [pause] Hallo" to be transcribed
                 // each phrase in its own language. The cost: every commit
                 // pays the LID penalty on the next transcribe.
-                if requestedLanguageCode == TranscriptionLanguageMode.autoPerPhraseCode {
+                if sessionLanguageCode == TranscriptionLanguageMode.autoPerPhraseCode {
                     sessionLockedLanguage = nil
                 }
             }
@@ -481,5 +553,73 @@ actor WhisperKitBackend: WhisperEngine {
         if lhs.isEmpty { return rhs }
         if rhs.isEmpty { return lhs }
         return lhs + " " + rhs
+    }
+}
+
+/// Dictation uses 16 kHz mono PCM. WhisperKit 0.18 reports a constant zero
+/// noSpeechProb, so check the audio before both partial and final inference.
+/// Keep the original time origin for the segment timestamps used by the
+/// streaming commit logic. Never remove a phrase by matching its spelling.
+enum DictationAudio {
+    private static let frameSize = 320   // 20 ms
+    private static let padding = 4800    // 300 ms for soft final consonants
+
+    /// Whisper's final timestamp can fall inside the last consonant. Once
+    /// every segment is committed and a quiet tail was trimmed, include up to
+    /// 160 ms of timestamp drift and the trailing pad. Otherwise the next
+    /// decode treats that sound in isolation as a new utterance.
+    static func committedCount(timestamp: Int, decoded: Int, captured: Int,
+                               hasLiveSegments: Bool) -> Int {
+        let boundary = max(0, min(timestamp, decoded))
+        if !hasLiveSegments, boundary > 0, decoded < captured,
+           decoded - boundary <= padding + 8 * frameSize {
+            return decoded
+        }
+        return boundary
+    }
+
+    static func forDecoding(_ samples: [Float], final: Bool = false) -> [Float] {
+        guard samples.count >= 3 * frameSize else { return [] }
+        var levels: [Float] = []
+        levels.reserveCapacity(samples.count / frameSize)
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for start in stride(from: 0, through: samples.count - frameSize, by: frameSize) {
+                var rms: Float = 0
+                vDSP_rmsqv(base + start, 1, &rms, vDSP_Length(frameSize))
+                levels.append(rms.isFinite ? rms : 0)
+            }
+        }
+
+        // Quiet rooms and low-gain microphones need a low floor. Use the
+        // quieter frames to reject steady background noise, with a ceiling
+        // so a clip that starts mid-word cannot set its own threshold too high.
+        // Ignore digitally muted frames when estimating room noise. Otherwise
+        // a transition from silence to a steady fan looks like speech.
+        let audible = levels.filter { $0 > 0.0001 }.sorted()
+        guard !audible.isEmpty else { return [] }
+        let floor = audible[audible.count / 10]
+        let threshold = max(0.0005, min(0.006, floor * 2))
+        // Require 60 ms of activity within 100 ms. A single key click at
+        // release must not make an otherwise silent tail worth decoding.
+        var active = 0
+        var lastActiveEnd = 0
+        for i in levels.indices {
+            if i >= 5 && levels[i - 5] > threshold { active -= 1 }
+            if levels[i] > threshold {
+                active += 1
+                if active >= 3 { lastActiveEnd = (i + 1) * frameSize }
+            }
+        }
+        guard lastActiveEnd > 0 else { return [] }
+        // WhisperKit skips inputs of one second or less (windowClipTime).
+        // Keep enough context for a short spoken reply, without padding quiet
+        // buffers or forcing early, unreliable partials.
+        let minimum = 17_600
+        let end = max(minimum, lastActiveEnd + padding)
+        if final && samples.count < minimum {
+            return samples + [Float](repeating: 0, count: minimum - samples.count)
+        }
+        return end < samples.count ? Array(samples.prefix(end)) : samples
     }
 }

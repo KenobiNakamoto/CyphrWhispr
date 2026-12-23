@@ -59,7 +59,16 @@ final class HistoryService: ObservableObject {
     @discardableResult
     func enableHistory() -> String? {
         var freshPhrase: String?
-        if !HistoryKeychain.hasMnemonic {
+        let existing: String?
+        do {
+            existing = try HistoryKeychain.readMnemonic()
+        } catch {
+            // Keychain unreadable (access denied, locked) — NOT "no key".
+            // Stop here rather than replace the key of an existing vault.
+            lastError = Self.describe(error)
+            return nil
+        }
+        if existing == nil {
             do {
                 let mnemonic = try BIP39.generateMnemonic()
                 try HistoryKeychain.storeMnemonic(mnemonic)
@@ -115,7 +124,9 @@ final class HistoryService: ObservableObject {
         guard let store else { return }
         Task {
             do {
-                entries = try await store.search(query)
+                let results = try await store.search(query)
+                guard prefs.historyEnabled, self.store === store, activeQuery == query else { return }
+                entries = results
             } catch {
                 lastError = Self.describe(error)
             }
@@ -135,6 +146,130 @@ final class HistoryService: ObservableObject {
                 lastError = Self.describe(error)
             }
         }
+    }
+
+    /// Permanently delete one entry.
+    func deleteEntry(_ id: Int64) {
+        guard let store else { return }
+        // Drop it from the visible list at once; the reload confirms it.
+        entries.removeAll { $0.id == id }
+        Task {
+            do {
+                try await store.delete(id: id)
+                await reload(store)
+            } catch {
+                lastError = Self.describe(error)
+                await reload(store)
+            }
+        }
+    }
+
+    // MARK: - File transcripts
+    //
+    // Full file transcripts behind "Reopen" (Settings → Transcribe) live in
+    // the encrypted vault. While History is off nothing is saved, and Reopen
+    // falls back to transcribing the source file again.
+
+    /// Save an encoded file transcript. No-op unless the vault is open.
+    func saveFileTranscript(_ payload: Data, id: UUID) {
+        guard prefs.historyEnabled, let store else { return }
+        Task {
+            do {
+                try await store.saveFileTranscript(archiveID: id.uuidString, payload: payload)
+            } catch {
+                lastError = Self.describe(error)
+            }
+        }
+    }
+
+    /// The encoded file transcript for `id`, or nil (History off, or none saved).
+    func loadFileTranscript(id: UUID) async -> Data? {
+        guard prefs.historyEnabled, let store else { return nil }
+        return try? await store.fileTranscript(archiveID: id.uuidString)
+    }
+
+    /// Remove a saved file transcript. No-op unless the vault is open.
+    func deleteFileTranscript(id: UUID) {
+        guard let store else { return }
+        Task { try? await store.deleteFileTranscript(archiveID: id.uuidString) }
+    }
+
+    // MARK: - Restore
+
+    enum RestoreError: Error, Equatable {
+        /// Not a valid BIP-39 phrase (word not in the list, wrong count, or
+        /// checksum mismatch).
+        case invalidPhrase
+        /// No vault file at the standard location and none was chosen.
+        case noVault
+        /// The phrase is valid but does not unlock this vault.
+        case wrongPhrase
+    }
+
+    /// Reopen History with the user's 12-word recovery phrase — after a new
+    /// Mac, a reinstall, or a lost Keychain item.
+    ///
+    /// `vaultFile` is an optional backup copy of `vault.db` to bring in. The
+    /// phrase is checked against the vault BEFORE anything is changed:
+    ///   • a wrong phrase changes nothing;
+    ///   • an existing vault being replaced by `vaultFile` is renamed, never
+    ///     deleted (`vault-replaced-<date>.db` in the same folder);
+    ///   • only a phrase that opens the vault is written to the Keychain.
+    func restore(phrase: String, vaultFile: URL?) async throws {
+        let mnemonic: String
+        do {
+            mnemonic = try BIP39.validate(phrase).joined(separator: " ")
+        } catch {
+            throw RestoreError.invalidPhrase
+        }
+
+        let fm = FileManager.default
+        let folder = vaultURL.deletingLastPathComponent()
+
+        // 1. Pick the file to test: a copy of the chosen backup, or the
+        //    vault already in place.
+        var candidate = vaultURL
+        if let vaultFile {
+            candidate = folder.appendingPathComponent("vault-restore-\(UUID().uuidString).db")
+            try fm.copyItem(at: vaultFile, to: candidate)
+        } else if !fm.fileExists(atPath: vaultURL.path) {
+            throw RestoreError.noVault
+        }
+
+        // 2. Prove the phrase opens it. `HistoryStore` would create an empty
+        //    database at a missing path, which is why existence is checked
+        //    above. The test connection closes when `probe` goes out of scope.
+        do {
+            let probe = try HistoryStore(vaultURL: candidate, mnemonic: mnemonic)
+            _ = try await probe.count()
+        } catch {
+            if candidate != vaultURL { try? fm.removeItem(at: candidate) }
+            if case HistoryStoreError.wrongKey = error { throw RestoreError.wrongPhrase }
+            throw error
+        }
+
+        // 3. Close the current vault before files move or the key changes.
+        store = nil
+        isReady = false
+        entries = []
+        totalCount = 0
+        activeQuery = ""
+
+        // 4. Put the restored file in place, keeping any vault it replaces.
+        if candidate != vaultURL {
+            if fm.fileExists(atPath: vaultURL.path) {
+                let stamp = ISO8601DateFormatter().string(from: Date())
+                    .replacingOccurrences(of: ":", with: "-")
+                try fm.moveItem(at: vaultURL,
+                                to: folder.appendingPathComponent("vault-replaced-\(stamp).db"))
+            }
+            try fm.moveItem(at: candidate, to: vaultURL)
+        }
+
+        // 5. Save the proven phrase and reopen.
+        try HistoryKeychain.storeMnemonic(mnemonic)
+        prefs.historyEnabled = true
+        await openVault()
     }
 
     /// Re-apply the current retention policy immediately. Called when the
@@ -178,13 +313,40 @@ final class HistoryService: ObservableObject {
         do {
             let store = try HistoryStore(vaultURL: vaultURL, mnemonic: mnemonic)
             _ = try await store.prune(policy: retentionPolicy)
+            guard prefs.historyEnabled else { return }
             self.store = store
             isReady = true
             lastError = nil
             await reload(store)
+            await importLegacyFileTranscripts(into: store)
         } catch {
             lastError = Self.describe(error)
             isReady = false
+        }
+    }
+
+    /// Move plain-JSON file transcripts written by older builds into the
+    /// encrypted vault, then move each JSON file to the Trash (recoverable,
+    /// not deleted). A file stays where it is if its import fails.
+    private func importLegacyFileTranscripts(into store: HistoryStore) async {
+        let fm = FileManager.default
+        let folder = AppSupportPaths.legacyTranscriptsRoot
+        guard let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return }
+        for name in names where name.hasSuffix(".json") {
+            let archiveID = String(name.dropLast(".json".count))
+            guard UUID(uuidString: archiveID) != nil else { continue }
+            let file = folder.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: file) else { continue }
+            do {
+                try await store.saveFileTranscript(archiveID: archiveID, payload: data)
+                try fm.trashItem(at: file, resultingItemURL: nil)
+            } catch {
+                continue
+            }
+        }
+        // Remove the folder only when nothing is left in it.
+        if (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty == true {
+            try? fm.removeItem(at: folder)
         }
     }
 
@@ -192,10 +354,12 @@ final class HistoryService: ObservableObject {
     /// search filter so a post-insert refresh doesn't drop the user's query.
     private func reload(_ store: HistoryStore) async {
         do {
-            totalCount = try await store.count()
-            entries = activeQuery.isEmpty
-                ? try await store.recent()
-                : try await store.search(activeQuery)
+            let query = activeQuery
+            let count = try await store.count()
+            let results = query.isEmpty ? try await store.recent() : try await store.search(query)
+            guard prefs.historyEnabled, self.store === store, activeQuery == query else { return }
+            totalCount = count
+            entries = results
         } catch {
             lastError = Self.describe(error)
         }
@@ -210,6 +374,9 @@ final class HistoryService: ObservableObject {
         }
     }
 
+    /// User-facing sentence for an error thrown by `restore` (Restore sheet).
+    static func message(for error: Error) -> String { describe(error) }
+
     /// Turn an internal error into a sentence fit for the History tab.
     private static func describe(_ error: Error) -> String {
         switch error {
@@ -221,6 +388,15 @@ final class HistoryService: ObservableObject {
             return "History database error — \(detail)."
         case BIP39.BIP39Error.entropyGenerationFailed:
             return "Couldn't generate a secure recovery phrase."
+        case RestoreError.invalidPhrase:
+            return "That is not a valid recovery phrase. Check each word and the word order."
+        case RestoreError.noVault:
+            return "No History vault on this Mac. Choose a vault file from a backup."
+        case RestoreError.wrongPhrase:
+            return "This recovery phrase does not open the vault. Nothing was changed."
+        case HistoryKeychain.KeychainError.unexpectedStatus(let status):
+            return "Couldn't read or save the History key in the Keychain (error \(status)). "
+                + "Allow CyphrWhispr in the Keychain prompt, then try again."
         default:
             return error.localizedDescription
         }

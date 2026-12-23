@@ -15,15 +15,53 @@ final class SettingsWindowController {
 
     private init() {}
 
-    /// Show (or bring to front) the Settings window. Brings the app forward so
-    /// the window appears in front of whatever app the user was just in.
+    /// Present after the menu has finished tracking, when it can no longer
+    /// return focus to the previous app as it closes.
     func show() {
-        if let window {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            return
+        DispatchQueue.main.async { [weak self] in
+            self?.present()
+        }
+    }
+
+    private func present() {
+        let window = self.window ?? makeWindow()
+        self.window = window
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+
+        // A retained window can be open on another Space. Order it in again
+        // so moveToActiveSpace applies to repeated requests as well.
+        if window.isVisible && !window.isOnActiveSpace && !window.styleMask.contains(.fullScreen) {
+            window.orderOut(nil)
+        }
+        if !window.styleMask.contains(.fullScreen),
+           let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+                ?? NSScreen.main {
+            let frame = Self.visibleFrame(for: window.frame, on: screen.visibleFrame)
+            if frame != window.frame { window.setFrame(frame, display: false) }
         }
 
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        // Menu-bar apps can still be inactive while activation is pending.
+        if !NSApp.isActive { window.orderFrontRegardless() }
+    }
+
+    /// Keep a valid manual placement. Recover a window saved on a different
+    /// display, including one whose coordinates are now outside the desktop.
+    static func visibleFrame(for saved: NSRect, on screen: NSRect) -> NSRect {
+        let width = min(saved.width, screen.width)
+        let height = min(saved.height, screen.height)
+        if !screen.intersects(saved) {
+            return NSRect(x: screen.midX - width / 2, y: screen.midY - height / 2,
+                          width: width, height: height)
+        }
+        return NSRect(x: max(screen.minX, min(saved.minX, screen.maxX - width)),
+                      y: max(screen.minY, min(saved.minY, screen.maxY - height)),
+                      width: width, height: height)
+    }
+
+    private func makeWindow() -> NSWindow {
         let host = NSHostingController(
             rootView: SettingsView()
                 .environmentObject(PreferencesStore.shared)
@@ -34,17 +72,14 @@ final class SettingsWindowController {
         // lets the SwiftUI content extend up under the transparent titlebar.
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.isReleasedWhenClosed = false
-        // Hide the system title — SettingsView draws its own centred title
-        // strip inside the content area so the title centres exactly above
-        // the sidebar / content split (macOS won't centre titles in
-        // `.fullSizeContentView` windows; it left-aligns them next to the
-        // traffic lights).
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        // The sidebar background extends under the native traffic lights.
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(SettingsDesign.pageBackground)
         window.isMovableByWindowBackground = true
-        // Hard floor on size — the sidebar (260pt) + content panel needs at
+        // Hard floor on size — the sidebar (218pt) + content panel needs at
         // least 880pt wide before rows start to feel cramped.
         window.minSize = NSSize(width: 880, height: 600)
         // Ideal first-launch size if no autosave entry exists yet. The
@@ -55,41 +90,6 @@ final class SettingsWindowController {
         // Autosaves position AND size between launches — the user's preferred
         // window dimensions stick even after a quit/relaunch.
         window.setFrameAutosaveName("CyphrWhisprSettingsWindow")
-        // Clamp to whatever fraction of the current screen is reasonable for
-        // a settings window — never larger than the visible frame minus a
-        // generous margin.
-        if let screen = window.screen ?? NSScreen.main {
-            let visible = screen.visibleFrame
-            let maxW = min(window.frame.width, visible.width - 80)
-            let maxH = min(window.frame.height, visible.height - 80)
-            if maxW < window.frame.width || maxH < window.frame.height {
-                let newFrame = NSRect(
-                    x: visible.midX - maxW / 2,
-                    y: visible.midY - maxH / 2,
-                    width: maxW,
-                    height: maxH
-                )
-                window.setFrame(newFrame, display: true)
-            }
-        }
-
-        // The centred "CyphrWhispr — Settings" title is drawn by SwiftUI
-        // (`SettingsView`) as a fixed-height overlay inside the standard
-        // title-bar band — the traffic lights float over its left end.
-        // It is NOT a titlebar accessory: an accessory always adds a
-        // SECOND band below the native title bar, doubling the chrome
-        // height. The overlay keeps the top bar at the standard ~28pt.
-        //
-        // The earlier accessory detour existed because every SwiftUI
-        // title strip kept collapsing during user-driven resize. That
-        // collapse had a real root cause — the strip competed for
-        // vertical space inside a ZStack whose siblings called
-        // `.ignoresSafeArea()`, which defeats SwiftUI's safe-area layout.
-        // With the strip moved to a layout-neutral `.overlay` carrying a
-        // rigid `.frame(height:)`, it can no longer be compressed.
-
-        self.window = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        return window
     }
 }
