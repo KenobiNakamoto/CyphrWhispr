@@ -25,79 +25,34 @@ struct TranscribeTabView: View {
     @State private var isTargeted = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                SectionHead3(
-                    title: "Transcribe",
-                    subtitle: "Drop or pick any audio or video file to get a clean transcript back. "
-                            + "Export as .txt, .srt, or .vtt."
-                )
-
-                dropZone
-                    .padding(.bottom, CWSpace.s5)
-
-                Card3(title: "Defaults") {
-                    Row3(label: "Model",
-                         sub: "Set on the Models tab. Used for new file transcripts.") {
-                        Text(activeModelDisplayName)
-                            .font(CWFont.mono(size: CWFont.s12, weight: .medium))
-                            .foregroundColor(.cwFg2)
-                    }
-                    Row3(label: "Language",
-                         sub: "Set on the General tab.",
-                         isLast: true) {
-                        Text(activeLanguageDisplayName)
-                            .font(CWFont.mono(size: CWFont.s12, weight: .medium))
-                            .foregroundColor(.cwFg2)
-                    }
+        SolarPage(title: "Files", subtitle: "Transcribe audio or video on this Mac. Export as TXT, SRT or VTT.") {
+            dropZone.padding(.bottom, CWSpace.s6)
+            Card3(title: "File defaults") {
+                Row3(label: "Speech model", sub: prefs.activeModelName) {
+                    CWButton(title: "Change model", variant: .ghost) { SettingsView.open(.models) }
                 }
-
-                if !recents.entries.isEmpty {
-                    recentsCard
+                Row3(label: "Language", sub: "You can change this in the transcript window.", isLast: true) {
+                    Text(prefs.fileTranscriptionDefaultLanguageCode == "en" ? "English" : "Auto-detect")
+                        .foregroundColor(.cwFg2)
                 }
             }
-            .padding(.horizontal, 30)
-            .padding(.top, 26)
-            .padding(.bottom, 36)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if !recents.entries.isEmpty { recentsCard }
         }
     }
 
-    // MARK: - Drop zone
-
     private var dropZone: some View {
         Button(action: openFilePicker) {
-            VStack(spacing: 10) {
-                Text("↓")
-                    .font(CWFont.mono(size: 36, weight: .semibold))
-                    .foregroundColor(isTargeted ? prefs.accent : .cwFg2)
-                Text(isTargeted ? "Release to transcribe" : "Drop an audio or video file")
-                    .font(CWFont.mono(size: CWFont.s13, weight: .medium))
-                    .foregroundColor(.cwFg1)
-                Text("or click to browse")
-                    .font(CWFont.mono(size: CWFont.s11, weight: .regular))
-                    .foregroundColor(.cwFg3)
+            VStack(alignment: .leading, spacing: 14) {
+                Text("CW / 02   ·   FILE INPUT").font(CWFont.mono(size: 11)).tracking(1)
+                Text(isTargeted ? "Release to transcribe" : "Drop audio or video here")
+                    .font(CWFont.display(26)).tracking(-0.9)
+                Text("Choose file…").font(.system(size: 13, weight: .semibold))
+                    .padding(.vertical, CWSpace.s2).padding(.horizontal, 14)
+                    .foregroundStyle(Color.cwBg).background(Color.cwFg1, in: RoundedRectangle(cornerRadius: CWRadius.sm))
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 160)
-            .background(
-                ZStack {
-                    Color.cwSurface1.opacity(isTargeted ? 0.55 : 0.30)
-                    if isTargeted {
-                        prefs.accent.opacity(0.08)
-                    }
-                }
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: CWRadius.lg)
-                    .strokeBorder(
-                        isTargeted ? prefs.accent : .cwBorderStrong,
-                        style: StrokeStyle(lineWidth: 1.2, dash: [6, 4])
-                    )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: CWRadius.lg))
-            .shadow(color: isTargeted ? prefs.accent.opacity(0.35) : .clear,
-                    radius: 16, x: 0, y: 0)
+            .padding(CWSpace.hero).frame(maxWidth: .infinity, alignment: .leading)
+            .background(SolarBackdrop()).clipShape(RoundedRectangle(cornerRadius: CWRadius.banner))
+            .overlay(RoundedRectangle(cornerRadius: CWRadius.banner).strokeBorder(isTargeted ? Color.cwAccent : .clear, lineWidth: 3))
         }
         .buttonStyle(.plain)
         .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
@@ -151,42 +106,28 @@ struct TranscribeTabView: View {
     /// Resolve the active model's friendly name from the catalog. Falls back
     /// to the raw model ID if the catalog doesn't list it (rare — only happens
     /// when the user pasted a custom model ID directly into preferences).
-    private var activeModelDisplayName: String {
-        ModelCatalog.all.first(where: { $0.id == prefs.activeModelID })?.displayName
-            ?? prefs.activeModelID
-    }
-
-    private var activeLanguageDisplayName: String {
-        if let lang = TranscriptionLanguageCatalog.language(for: prefs.selectedLanguageCode) {
-            if let native = lang.nativeName {
-                return "\(lang.displayName) — \(native)"
-            }
-            return lang.displayName
-        }
-        return prefs.selectedLanguageCode
-    }
-
-    // MARK: - Recents
-
     private var recentsCard: some View {
         Card3(title: "Recent", meta: "\(recents.entries.count)") {
             ForEach(Array(recents.entries.enumerated()), id: \.element.id) { idx, entry in
                 Row3(label: entry.filename,
                      sub: entryDetailText(entry),
                      isLast: idx == recents.entries.count - 1) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: CWSpace.s2) {
                         statusToken(for: entry.outcome)
                         CWButton(title: "Reopen",
                                  variant: .ghost,
                                  indicator: .glyph("↻")) {
                             // Prefer the saved transcript — instant, no re-run.
-                            // Fall back to re-transcribing the source file only
-                            // for entries with no archive (failures, or entries
-                            // recorded before transcript archiving shipped).
-                            if let saved = recents.archivedTranscript(for: entry) {
-                                TranscriptResultWindowController.shared.showSavedWindow(transcript: saved)
-                            } else {
-                                TranscriptResultWindowController.shared.showNewWindow(for: entry.sourceURL)
+                            // Fall back to re-transcribing the source file for
+                            // entries with no saved transcript (failures, or
+                            // recorded while History was off). The saved copy
+                            // lives in the encrypted vault, so loading is async.
+                            Task { @MainActor in
+                                if let saved = await recents.archivedTranscript(for: entry) {
+                                    TranscriptResultWindowController.shared.showSavedWindow(transcript: saved)
+                                } else {
+                                    TranscriptResultWindowController.shared.showNewWindow(for: entry.sourceURL)
+                                }
                             }
                         }
                     }
@@ -198,8 +139,8 @@ struct TranscribeTabView: View {
                     recents.clearAll()
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, CWSpace.s4)
+            .padding(.vertical, CWSpace.inset)
             .overlay(Rectangle().fill(Color.cwBorder).frame(height: 1), alignment: .top)
         }
     }

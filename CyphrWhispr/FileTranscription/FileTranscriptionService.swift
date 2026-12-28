@@ -60,6 +60,7 @@ final class FileTranscriptionService: ObservableObject {
     var onTranscribed: ((FileTranscript) -> Void)?
 
     private let transcriber: FileTranscriber
+    private var jobID = UUID()
     private var workTask: Task<Void, Never>?
 
     /// The decoded 16 kHz mono Float32 buffer, retained after the first decode
@@ -120,13 +121,17 @@ final class FileTranscriptionService: ObservableObject {
     func retranscribe(languageCode newCode: String) {
         guard newCode != languageCode else { return }
         languageCode = newCode
-        workTask?.cancel()
+        jobID = UUID()
+        let previous = workTask
+        previous?.cancel()
 
         if decodedSamples != nil {
             // Audio already in memory (initial run earlier this session) —
             // re-run just the transcribe step at the new language.
             status = .transcribing(progress: 0)
             workTask = Task { [weak self] in
+                await previous?.value
+                guard !Task.isCancelled else { return }
                 await self?.runTranscribe()
             }
         } else {
@@ -136,6 +141,8 @@ final class FileTranscriptionService: ObservableObject {
             // language change genuinely requires re-running the model.
             status = .decoding(progress: 0)
             workTask = Task { [weak self] in
+                await previous?.value
+                guard !Task.isCancelled else { return }
                 await self?.runPipeline()
             }
         }
@@ -148,6 +155,7 @@ final class FileTranscriptionService: ObservableObject {
     /// during the transcribe phase still lets that call complete in the
     /// background before being discarded.
     func cancel() {
+        jobID = UUID()
         workTask?.cancel()
         workTask = nil
         status = .failed(message: "Cancelled.")
@@ -156,6 +164,7 @@ final class FileTranscriptionService: ObservableObject {
     // MARK: - Pipeline
 
     private func runPipeline() async {
+        let id = jobID
         // Step 1 — decode the file into a 16 kHz mono Float32 buffer.
         let samples: [Float]
         let durationSeconds: TimeInterval
@@ -165,7 +174,7 @@ final class FileTranscriptionService: ObservableObject {
                 // decode runs off-main so it doesn't stall the UI). Hop back
                 // to the main actor before touching @Published state.
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.jobID == id else { return }
                     if case .decoding = self.status {
                         self.status = .decoding(progress: p)
                     }
@@ -175,17 +184,14 @@ final class FileTranscriptionService: ObservableObject {
             // `AVAsset.duration` — matches what Whisper saw.
             durationSeconds = TimeInterval(samples.count) / 16_000.0
         } catch is CancellationError {
-            self.status = .failed(message: "Cancelled.")
             return
         } catch {
+            guard !Task.isCancelled else { return }
             self.status = .failed(message: error.localizedDescription)
             return
         }
 
-        guard !Task.isCancelled else {
-            status = .failed(message: "Cancelled.")
-            return
-        }
+        guard !Task.isCancelled else { return }
 
         // Guard against silent / empty files. WhisperKit will happily accept
         // a zero-length buffer and return an empty transcript, but the UX is
@@ -212,6 +218,7 @@ final class FileTranscriptionService: ObservableObject {
     /// Shared by the initial pipeline and every `retranscribe(...)` override.
     /// Assumes `status` is already `.transcribing` and `decodedSamples` is set.
     private func runTranscribe() async {
+        let id = jobID
         guard let samples = decodedSamples else {
             status = .failed(message: "No decoded audio to transcribe.")
             return
@@ -220,6 +227,7 @@ final class FileTranscriptionService: ObservableObject {
         do {
             try await transcriber.load(modelName: modelName)
         } catch {
+            guard !Task.isCancelled else { return }
             status = .failed(message: error.localizedDescription)
             return
         }
@@ -239,12 +247,13 @@ final class FileTranscriptionService: ObservableObject {
                     // still in the transcribing state, so a late callback can't
                     // resurrect progress after cancellation or completion.
                     Task { @MainActor [weak self] in
-                        guard let self, case .transcribing = self.status else { return }
+                        guard let self, self.jobID == id, case .transcribing = self.status else { return }
                         self.status = .transcribing(progress: fraction)
                     }
                 }
             )
         } catch {
+            guard !Task.isCancelled else { return }
             status = .failed(message: error.localizedDescription)
             return
         }

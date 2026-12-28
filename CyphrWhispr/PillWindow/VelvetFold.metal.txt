@@ -1,0 +1,372 @@
+// Velvet Fold • Metal shading language. Loaded only from the signed app bundle.
+#include <metal_stdlib>
+using namespace metal;
+
+// Kept in float4 groups to match VelvetFrame without implicit alignment gaps.
+struct Frame {
+    float4 seed, shape;
+    float4 clock;       // pass progress, light X, rim clock, speech level
+    float4 state;       // finishing mix, pulse, edge softness, points per pixel
+    float4 low, high;   // seven bar heights in points
+};
+constant float2 extent(170,48);
+constant float pi = M_PI_F;
+constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+
+// Virtual scale: one point = one mm. Oil coating off. The colour in the
+// moving artwork is separate from the optical response of the surface.
+constant float depthMM = 14.0f;
+constant float ior = 1.139f;
+constant float tension = 0.073f;
+constant float lc2 = tension * 1.0e6f / (998.0f * 9.81f);
+constant float rise = .67f, ripples = 1.06f, focusGain = .85f, lampStrength = 3.3f;
+
+float bell(float x) { return exp(-x*x); }
+float capsule(float2 p) {
+    float2 v=p-extent*.5f;
+    v.x=max(abs(v.x)-61.f,0.f);
+    return length(v)-24.f;
+}
+
+float glyph(float2 p, bool word, constant Frame &f, texture2d<float> letters) {
+    if (p.x<68.f || word) return (letters.sample(linearClamp,p/extent,level(0)).r-.5f)*16.f;
+    int i=clamp(int(floor((p.x-91.f)/7.25f+.5f)),0,6);
+    float h=i<4 ? f.low[i] : f.high[i-4];
+    float2 q=float2(p.x-91.f-7.25f*i,p.y-24.f);
+    q.y=max(abs(q.y)-max(h*.5f-1.82f,.02f),0.f);
+    return length(q)-1.82f;
+}
+
+// Half-millimetre lattice. Pin the contact line on the rim and the outside
+// of the shapes. The inset faces themselves remain dry.
+kernel void velvetBoundary(constant Frame &f [[buffer(0)]],
+                           texture2d<float> letters [[texture(0)]],
+                           texture2d<float,access::write> mask [[texture(1)]],
+                           uint2 i [[thread_position_in_grid]]) {
+    float2 p=(float2(i)+.5f)*.5f;
+    float rim=-capsule(p)-.88f, mix=f.state.x;
+    float d=glyph(p,mix>.52f,f,letters);
+    float object=p.x<68.f ? 1.82f : 1.48f-.44f*mix;
+    float e=min(rim,d);
+    float pin=1.f-smoothstep(-.36f,.40f,e);
+    if(p.x>=68.f && d<rim) pin*=abs(1.f-2.f*mix);
+    mask.write(float4((rim<d?1.20f:object)*rise,e,pin,smoothstep(-.22f,.22f,e)),i);
+}
+float elevation(texture2d<float,access::read> src, int2 i) {
+    return src.read(uint2(clamp(i,int2(0),int2(339,95)))).r;
+}
+
+// Relax the nonlinear Young–Laplace equation using slopes at the cell faces.
+kernel void velvetRelax(texture2d<float,access::read> src [[texture(0)]],
+                        texture2d<float,access::read> mask [[texture(1)]],
+                        texture2d<float,access::write> dst [[texture(2)]],
+                        uint2 i [[thread_position_in_grid]]) {
+    float3 pin=mask.read(i).xyz;
+    if(pin.z>=.9999f){ dst.write(float4(pin.x),i); return; }
+    int2 c=int2(i), x=int2(1,0), y=int2(0,1);
+    float h=src.read(i).r;
+    float4 adj=float4(elevation(src,c+x),elevation(src,c+y),elevation(src,c-x),elevation(src,c-y));
+    float4 corners=float4(elevation(src,c+x+y),elevation(src,c-x+y),elevation(src,c-x-y),elevation(src,c+x-y));
+    float4 gn=2.f*(adj-h);
+    float4 gt=.5f*(adj.yzwx-adj.wxyz+corners-corners.wxyz);
+    float4 w=rsqrt(1.f+gn*gn+gt*gt);
+    float next=dot(adj,w)/(dot(w,float4(1))+.25f/lc2);
+    dst.write(float4(mix(mix(h,next,.86f),pin.r,pin.b)),i);
+}
+
+float wave(float2 p, float lambda, float2 direction, float phase, float t) {
+    float k=2.f*pi*1000.f/lambda;
+    float omega=sqrt(9.81f*k*(1.f+k*k*lc2*1.e-6f)*tanh(k*.001f*depthMM));
+    return sin(k*.001f*dot(p,normalize(direction))-.065f*t*omega+phase);
+}
+kernel void velvetSurface(constant Frame &f [[buffer(0)]],
+                          texture2d<float,access::read> src [[texture(0)]],
+                          texture2d<float,access::read> mask [[texture(1)]],
+                          texture2d<float,access::write> dst [[texture(2)]],
+                          uint2 i [[thread_position_in_grid]]) {
+    float2 p=(float2(i)+.5f)*.5f;
+    float4 contact=mask.read(i);
+    float t=f.clock.z;
+    float rip=.32f*wave(p,33,float2(1,.21),.8,t)+.145f*wave(p,19,float2(.72,-.56),2.1,t)
+             +.097f*wave(p,13,float2(.43,.88),.12,t)+.047f*wave(p,9,float2(.9,-.08),3.7,t);
+    float free=smoothstep(0.f,3.8f,max(0.f,contact.g));
+    float z=src.read(i).r+rip*free*ripples*(.30f+f.clock.w*.93f);
+    dst.write(float4(z,contact.a,0,0),i);
+}
+
+kernel void velvetSlope(texture2d<float,access::read> src [[texture(0)]],
+                        texture2d<float,access::write> dst [[texture(1)]],
+                        uint2 i [[thread_position_in_grid]]) {
+    int2 c=int2(i), x=int2(1,0), y=int2(0,1);
+    float2 g=float2(elevation(src,c+x)-elevation(src,c-x),elevation(src,c+y)-elevation(src,c-y));
+    float2 diag=float2(elevation(src,c+x+y)-elevation(src,c-x-y),elevation(src,c+x-y)-elevation(src,c-x+y));
+    g=(2.f*g+float2(diag.x+diag.y,diag.x-diag.y)*.5f)/3.f;
+    dst.write(float4(g,src.read(i).rg),i);
+}
+
+struct Ray {
+    float4 position [[position]];
+    float radius [[point_size]];
+    float flux;
+};
+
+// Project four incident rays per cell. Metal texture coordinates start at
+// the top left. Clip space points in the opposite vertical direction.
+vertex Ray velvetRay(uint id [[vertex_id]], texture2d<float> normals [[texture(0)]]) {
+    float2 uv=(float2(id%680,id/680)+.5f)/float2(680,192);
+    float4 s=normals.sample(linearClamp,uv,level(0));
+    float3 d=refract(float3(0,0,-1),normalize(float3(-s.xy,1)),1.f/ior);
+    float2 hit=uv+d.xy*((depthMM+s.z)/-d.z)/extent;
+    return {float4(hit*float2(2,-2)+float2(-1,1),0,1),5.f,s.w};
+}
+fragment float4 velvetDeposit(Ray ray [[stage_in]], float2 uv [[point_coord]]) {
+    float2 v=(uv-.5f)*5.f;
+    return float4(ray.flux*exp(-dot(v,v)/1.36f)*.05953f,0,0,0);
+}
+
+vertex float4 velvetTriangle(uint id [[vertex_id]]) {
+    return float4(id==1 ? 3 : -1,id==2 ? 3 : -1,0,1);
+}
+
+constant float3 coal(.008,.007,.013), tomato(.96,.122,.022),
+                peach(1.,.51,.19), cream(1.,.849,.574);
+float sat(float v) { return saturate(v); }
+float occupancy(float d, float aa) { return 1.f-smoothstep(-aa,aa,d); }
+float grainNoise(float2 p){
+    float3 q=fract(float3(p.xyx)*float3(.1031,.1030,.0973));
+    q+=dot(q,q.yzx+33.33);
+    return fract((q.x+q.y)*q.z);
+}
+float3 hot(float v){
+    float3 c=mix(coal,float3(.28,.019,.04),smoothstep(.01,.44,v));
+    c=mix(c,tomato,smoothstep(.31,.77,v));
+    c=mix(c,peach,smoothstep(.68,.95,v));
+    return mix(c,cream,smoothstep(.91,1.22,v));
+}
+// Thin layers shift colour according to their changing optical thickness.
+float3 iridescence(float thickness,float phase){
+    float3 wave=cos(6.283185*(thickness*float3(0.94,1.12,1.32)+float3(.07,.1,.02))+phase);
+    return (.5+.5*wave)*float3(.81,.8,.82)+float3(.14,.08,.08);
+}
+float envelope(float x){return 1.-smoothstep(.42,.645,abs(x));}
+// A pass has finite support. Its profile and shear are fixed for the duration.
+// Moving the coordinate frame to the right carries every fold along with it.
+float3 paint(float2 p, constant Frame &f){
+    float4 seed=f.seed, shape=f.shape;
+    float time=f.clock.x, lightX=f.clock.y;
+    // Pigment variations in the original artwork, distinct from oil coating.
+    float film=.28;
+
+    float dx=p.x-lightX;
+    float y=p.y-.5;
+    float a=seed.x*6.283,b=seed.y*6.283;
+
+    float lean=(seed.z-.5)*.49;
+    float slope=-.14+lean;
+    float soft=.15;
+    float t=time*2.35;
+    float y1=y+.044*sin(dx*10.+a+t)+.052*sin(y*5.+b-1.6*t);
+    float wave=sin(y1*(2.85+1.6*shape.x)+a+t*.86);
+    float curl=sin(y1*(5.1+shape.z*1.7)+b-t*.75+dx*4.);
+    float bend=slope*y1+soft*(.82*wave+.33*curl);
+    float drips=sin(9.8*y1+2.7*curl+dx*5.+b-t)+.37*sin(17.*y1+wave*2.3-3.*t);
+    float s=dx+bend+.038*drips*film+.017*sin(6.6*dx+b+t)*wave;
+    float width=.85+.28*seed.w;
+    s/=width;
+    float shift=.03*curl+.028*sin(2.4*t+y*4.+a);
+    float warm=bell((s+.124)/(.152+.037*shape.y));
+    float echo=bell((s-.229-shift)/(.104+.059*shape.w));
+    float trough=bell((s-.069-shift*.4)/(.091+.049*shape.x));
+    float accent=bell((s+.079+.015*wave)/.053);
+    float bands=warm*(.91+.135*accent+.042*sin(6.*y+b));
+    float3 rgb=hot(bands)+hot(echo*(.75+.135*shape.x))*.9;
+    float teal=1.20;
+    rgb=rgb*(1.-.55*trough)+float3(.028,.241,.266)*teal*trough;
+    rgb+=float3(.085,.021,.022)*bell(s/.32);
+    float thickness=1.44+2.08*s+.37*wave+.15*drips+.52*curl;
+    float3 oil=iridescence(thickness,1.15*sin(t+b));
+    float mask=.53*trough+.65*bell((s+.008)/.066)+.33*bell((s-.229)/.103);
+    rgb=mix(rgb,(.7*oil+.35*rgb),sat(film*mask));
+    rgb*=envelope(dx)*(.83+.17*bell((y+.34*sin(b+t))/.55));
+    float gain=(.57+.43*f.clock.w)*(1.-.19*f.state.x);
+    return rgb*gain;
+}
+// Perimeter distance from top left, clockwise around both end caps.
+float arc(float2 p){
+    if(p.x>146.)return 122.+24.*(atan2(p.y-24.,p.x-146.)+pi*.5);
+    if(p.x<24.)return 244.+24.*(pi*1.5+atan2(24.-p.y,24.-p.x));
+    return p.y<24.?p.x-24.:122.+24.*pi+146.-p.x;
+}
+float spot(float d,float centre,float width){
+    float l=244.+48.*pi;
+    float s=((d-centre+l*.5)-l*floor((d-centre+l*.5)/l))-l*.5;
+    return bell(s/width);
+}
+float3 normalOf(float4 sampleN){return normalize(float3(-sampleN.xy,1.));}
+float fresnel(float ci,float ct,float n){
+    float rs=(ci-n*ct)/(ci+n*ct),rp=(n*ci-ct)/(n*ci+ct);
+    return .5*(rs*rs+rp*rp);
+}
+// Single-interface refraction, Fresnel reflection and overhead caustics.
+float3 optics(float2 p, constant Frame &f, texture2d<float> normals, texture2d<float> fluxMap){
+    float2 span=extent;
+    float time=f.clock.x, lightX=f.clock.y, orbit=f.clock.z;
+    float4 seed=f.seed;
+
+    float4 S=normals.sample(linearClamp,p/span);
+    float3 N=normalOf(S);
+    float3 I=float3(0.,0.,-1.);
+    // Trace the eye ray from the true height of the water to the colour plane.
+    float3 T=refract(I,N,1./ior);
+    float2 hit=p+T.xy*((depthMM+S.z)/-T.z);
+    float3 R=reflect(I,N);
+    float c0=dot(-I,N),c2=dot(-T,N);
+    float F=fresnel(c0,c2,ior);
+    float density=fluxMap.sample(linearClamp,hit/span).r;
+    float3 tex=paint(hit/span,f);
+    // A quiet warm/cool studio environment reflected by the curved surface.
+    float2 st=p/span;
+    float offset=st.x-lightX;
+    float mask=envelope(offset);
+    float bright=bell((offset+.12)/.245);
+    float area=bell((R.x+.39*sin(2.4*orbit)+.15*(st.x-.5))/.31)*bell((R.y+.64)/.16);
+    float sky=bell((R.y-.55-.12*sin(5.*st.x+orbit))/.18)*bell((R.x-.46)/.51);
+    float rimBeam=bell((R.x+.76)/.065)*bell(R.y/.42);
+    float3 env=float3(.016,.022,.028)+float3(.85,.98,1.)*sky*.55+float3(.8,.64,.43)*rimBeam;
+    env+=float3(1.,.65,.27)*area*(.38+2.6*bright)+float3(.82,.43,.20)*bright*.085;
+    // Intersect a moving pair of strip lights and a warm panel 36 mm above
+    // the level surface. Grazing and downward rays see the dark environment.
+    float2 q=(p+(36.-S.z)*R.xy/max(.12,R.z))/span;
+    float along=q.x-lightX;
+    float y=q.y-.5;
+    float w=along+.12*sin(2.6*y+time*2.35+6.283*seed.x)+.155*y;
+    float top=bell((y+.76)/.155)*bell(w/.32);
+    float bottom=bell((y-.85)/.22)*bell((along-.08)/.31);
+    float ribbon=bell((w+.143)/.067)*bell(y/.69);
+    float pool=bell((w+.044)/.29)*bell(y/.86);
+    float glancing=bell((w-.222)/.089)*bell(y/.77);
+    float3 panel=float3(1.,.51,.19)*(1.75*top+1.36*ribbon+.32*pool)
+           +float3(.30,.75,.80)*(1.8*bottom+.38*glancing);
+    // Polar studio lighting: flag the near-normal centre to keep deep blacks.
+    float flag=smoothstep(.025,.28,length(R.xy));
+    env+=lampStrength*panel*flag*mask*smoothstep(0.,.26,R.z);
+    float3 Fr=float3(F);
+    // Artistic light source is in display space. Combine radiance in linear RGB.
+    float3 direct=pow(max(tex,float3(0.)),float3(2.2));
+    float gain=1.+focusGain*clamp(density-1.,-.92,3.8);
+    float3 lum=(1.-Fr)*direct*gain+Fr*env;
+    float n=grainNoise(floor(p*4.3))+grainNoise(floor(p*2.75)+.68)-1.;
+    float3 lit=pow(max(lum,float3(0.)),float3(1./2.2));
+    return coal+lit+n*.42*.14*sqrt(lit);
+}
+
+
+float2 edgeNormal(float2 p, bool word, constant Frame &f, texture2d<float> letters, float delta) {
+    float2 step=float2(delta,0);
+    float2 dir=float2(glyph(p+step,word,f,letters)-glyph(p-step,word,f,letters),
+                      glyph(p+step.yx,word,f,letters)-glyph(p-step.yx,word,f,letters));
+    return dir/max(length(dir),.001f);
+}
+
+float3 inset(float3 field, float2 p, float aa, float lamp, constant Frame &f, texture2d<float> letters) {
+    float d=glyph(p,false,f,letters), X=170.f*lamp-p.x;
+    float3 L=normalize(float3(X*.019f,-.74f+.28f*sin(f.clock.z*1.62f),.97f));
+    float facing=dot(edgeNormal(p,false,f,letters,.13f),L.xy);
+    float2 shadow=float2(-L.x*6.6f,-L.y*5.7f);
+    float env=.25f+.75f*bell(X/46.f);
+    float lip=bell((d-.41f)/.31f);
+    field=mix(field,float3(.039,.027,.02),.85f*bell(d/.79f));
+    field+=lip*(.06f+.47f*max(-facing,0.f))*float3(1.,.71,.43);
+    float inner=1.f-smoothstep(-aa-.4f,aa+.4f,glyph(p+shadow*.42f,false,f,letters));
+    float3 face=float3(1.,.928,.81)*(.74f+.18f*env-.08f*(p.y-24.f)/24.f)*(.37f+.63f*inner);
+    face+=float3(.35,.25,.15)*max(0.f,facing)*smoothstep(-1.54f,.18f,d);
+    return mix(field,face,1.f-smoothstep(-aa,aa,d));
+}
+
+// The bars and text sit above the waterline and cast an exterior shadow.
+float3 raised(float3 field, float2 plane, bool word, float aa, float3 L, float activePass,
+              constant Frame &frame, texture2d<float> letters) {
+    float lightX=frame.clock.y;
+    float lift=(word?1.15:1.48)*1.05;
+    float2 rise=float2(0.,lift*.38);
+    float2 p=plane+rise;
+    float2 v=edgeNormal(p,word,frame,letters,.22);
+    float d=glyph(p,word,frame,letters);
+    float f=dot(v,L.xy);
+    float bevel=word?.46:.85;
+    float emb=smoothstep(-bevel,.05,d);
+    float3 N=normalize(float3(v*emb*1.3,1.-.46*emb));
+    float3 eye=float3(0.,0.,1.);
+    float gloss=pow(sat(dot(normalize(L+eye),N)),26.);
+    float lambert=sat(dot(N,L));
+    float env=bell((170.*lightX-p.x)/43.)*activePass;
+    float3 base=word?float3(1.,.944,.852):float3(1.,.851,.62);
+    float3 face=base*(.713+.239*lambert+.115*env-.044*(p.y-24.)/12.);
+    face*=1.-.19*emb;
+    face+=float3(1.,.92,.74)*(.18*gloss+.245*max(0.,f)*emb+.49*bell((d+.17)/.18)*max(0.,f));
+    float D=glyph(plane,word,frame,letters);
+    float shadow=0.,block=0.,sideLight=0.;
+    float2 slope=L.xy/max(.62,L.z);
+    for(int i=1;i<=7;i++){
+        float z=float(i)/7.;
+        float shadeD=glyph(plane+z*slope*lift*1.98,word,frame,letters);
+        float softness=aa+z*lift*.91;
+        shadow=max(shadow,occupancy(shadeD,softness)*(1.-.19*z));
+        float sd=glyph(plane+rise*z,word,frame,letters);
+        float side=occupancy(sd,aa);
+        block=max(block,side);
+        sideLight=max(sideLight,side*z);
+    }
+    float occlusion=bell(max(D,0.)/(.55*lift+.10));
+    float3 substrate=field;
+    substrate*=1.-.91*max(shadow,.91*occlusion);
+    float3 sideBase=mix(float3(.139,.099,.063),float3(.79,.598,.368),sideLight*.66);
+    sideBase*=.63+.31*env+.45*max(f,0.);
+    substrate=mix(substrate,sideBase,block);
+    return mix(substrate,face,occupancy(d,aa));
+}
+
+
+fragment float4 velvetComposite(float4 position [[position]], constant Frame &frame [[buffer(0)]],
+                                texture2d<float> letters [[texture(0)]],
+                                texture2d<float> normals [[texture(1)]],
+                                texture2d<float> fluxMap [[texture(2)]]) {
+    float aa=frame.state.z, finish=frame.state.x, pulse=frame.state.y;
+    float lightX=frame.clock.y, time=frame.clock.x, orbit=frame.clock.z;
+    float4 seed=frame.seed;
+    float2 p=position.xy*frame.state.w-10.f;
+    float sd=capsule(p);
+    float s=arc(p);
+    float perimeter=244.+48.*pi;
+    // Continuous arc-length tracking, clockwise. The amber afterglow follows
+    // a compact white-gold head, independent of the interior light pass.
+    float travel=(orbit/4.4+.12)*perimeter;
+    float delta=((s-travel+perimeter*.5)-perimeter*floor((s-travel+perimeter*.5)/perimeter))-perimeter*.5;
+    float comet=bell(delta/(delta<0.?32.:10.5));
+    float glow=bell((delta+22.)/(delta< -22.?61.:32.));
+    float sp=spot(s,travel-1.,6.4);
+    float3 accent=float3(1.,.35,.076);
+    float3 rim=float3(.22,.164,.134)+accent*(.71*glow+.44*comet)
+    +float3(1.,.75,.41)*(.80*comet+.63*sp)
+    +float3(.13,.25,.49)*spot(s,travel-65.,26.)+.13*pulse;
+    if(sd>aa){
+        float halo=(.35*glow+.48*comet+.11*pulse)*bell(sd/4.3)+.09*glow*bell(sd/6.);
+        halo*=1.-smoothstep(7.,10.,sd);
+        return float4((accent+float3(.0,.21,.23)*comet)*halo,halo);
+    }
+    float activePass=smoothstep(-.46,.06,lightX)*(1.-smoothstep(.94,1.46,lightX));
+    float3 L=normalize(float3((170.*lightX-p.x)*.018*activePass,-.74+.22*sin(time*4.+seed.x*6.28)*activePass,1.));
+    float3 field=optics(p,frame,normals,fluxMap);
+    field*=.74+.26*smoothstep(0.,4.,-sd);
+    field+=accent*(.12*glow+.25*comet)*bell(sd/3.8);
+    field+=pulse*float3(.045,.018,.009)*envelope(p.x/170.-lightX);
+    float txt=smoothstep(.35,.93,finish);
+    float lamp=mix(.5,clamp(lightX,.095,.905),activePass);
+    float3 result=p.x<68.f ? inset(field,p,aa,lamp,frame,letters)
+     : raised(field,p,finish>.52,aa,L,activePass,frame,letters);
+    if(p.x>67.) result=mix(field,result,finish>.52?txt:1.-smoothstep(.0,.49,finish));
+    float edge=smoothstep(-1.14-aa,-1.14+aa,sd);
+    result=mix(result,rim,edge);
+    float alpha=1.-smoothstep(-aa,aa,sd);
+    return float4(result*alpha,alpha);
+}

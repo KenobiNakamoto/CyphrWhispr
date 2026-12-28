@@ -130,22 +130,32 @@ final class FoundationModelsCleaner: TranscriptionCleaner, Sendable {
         let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRaw.isEmpty else { return .empty }
 
-        // Race the LM call against a sleep. Whoever finishes first wins; the
-        // other gets cancelled. We use a non-throwing TaskGroup so each branch
-        // returns a fully-formed PolishOutcome — the timeout branch returns
-        // `.rejected(reason:)`, the LM branch returns whatever it computes.
-        return await withTaskGroup(of: PolishOutcome.self) { group in
-            group.addTask {
-                await Self.callLanguageModel(prompt: prompt, input: trimmedRaw)
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return .rejected(reason: "Cleanup timed out after \(Self.format(timeout: timeout))")
-            }
-            let first = await group.next() ?? .rejected(reason: "Cleanup yielded no result")
-            group.cancelAll()
-            return first
+        return await Self.withDeadline(timeout: timeout) {
+            await Self.callLanguageModel(prompt: prompt, input: trimmedRaw)
         }
+    }
+
+    /// A task group waits for cancelled children on exit. A slow model can
+    /// ignore cancellation, so use a one-result stream to release the caller.
+    static func withDeadline(
+        timeout: TimeInterval,
+        operation: @escaping @Sendable () async -> PolishOutcome
+    ) async -> PolishOutcome {
+        let (stream, continuation) = AsyncStream<PolishOutcome>.makeStream()
+        let worker = Task {
+            let result = await operation()
+            continuation.yield(result)
+            continuation.finish()
+        }
+        let timer = Task {
+            do { try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000)) }
+            catch { return }
+            continuation.yield(.rejected(reason: "Cleanup timed out after \(format(timeout: timeout))"))
+            continuation.finish()
+        }
+        defer { worker.cancel(); timer.cancel(); continuation.finish() }
+        var iterator = stream.makeAsyncIterator()
+        return await iterator.next() ?? .rejected(reason: "Cleanup cancelled")
     }
 
     /// Single LM round-trip. Static so it can be called from inside a TaskGroup

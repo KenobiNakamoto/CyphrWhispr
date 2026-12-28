@@ -84,15 +84,34 @@ enum HistoryKeychain {
     }
 
     /// The stored mnemonic, or `nil` if the vault has never been set up.
+    /// Swallows read errors — use `readMnemonic()` wherever a missing key
+    /// would lead to generating a new one.
     static func loadMnemonic() -> String? {
+        try? readMnemonic()
+    }
+
+    /// The stored mnemonic; `nil` ONLY when no item exists
+    /// (`errSecItemNotFound`). Every other status throws.
+    ///
+    /// The distinction protects the vault: a denied Keychain access prompt
+    /// (common after a re-signed build changes the app's ACL identity) or a
+    /// locked keychain must not look like "never set up" — that would make
+    /// `enableHistory()` generate a new phrase and `storeMnemonic` delete the
+    /// only key that can open the existing vault.
+    static func readMnemonic() throws -> String? {
         var query = baseQuery()
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+        guard let data = item as? Data,
+              let mnemonic = String(data: data, encoding: .utf8) else {
+            throw KeychainError.unexpectedStatus(errSecDecode)
+        }
+        return mnemonic
     }
 
     /// True if a vault mnemonic is stored — i.e. history has been set up.

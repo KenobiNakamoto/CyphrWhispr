@@ -14,10 +14,46 @@ import Combine
 final class PreferencesStore: ObservableObject {
     static let shared = PreferencesStore()
 
+    enum PillStyle: String, CaseIterable {
+        case velvetFold, classic
+
+        var title: String { self == .velvetFold ? "Velvet Fold" : "Classic" }
+    }
+
+    @Published var pillStyle: PillStyle {
+        didSet { UserDefaults.standard.set(pillStyle.rawValue, forKey: Key.pillStyle) }
+    }
+
+    @Published var reducePillMotion: Bool {
+        didSet { UserDefaults.standard.set(reducePillMotion, forKey: Key.reducePillMotion) }
+    }
+
+    enum PillSize: String, CaseIterable {
+        case small, standard, large
+
+        var scale: CGFloat {
+            switch self {
+            case .small: return 0.8
+            case .standard: return 1
+            case .large: return 1.25
+            }
+        }
+
+        // Include shadow bleed in the host's bounds at every scale.
+        var panelSize: CGSize { CGSize(width: 242 * scale, height: 132 * scale) }
+    }
+
+    @Published var pillSize: PillSize {
+        didSet { UserDefaults.standard.set(pillSize.rawValue, forKey: Key.pillSize) }
+    }
+
     private enum Key {
         static let activeModelID = "Whisper.activeModelID"
         static let selectedLanguageCode = "Whisper.selectedLanguageCode"
         static let didCompleteFirstRun = "App.didCompleteFirstRun"
+        static let reducePillMotion = "Pill.reduceMotion"
+        static let pillStyle = "Pill.style"
+        static let pillSize = "Pill.size"
         static let accentHex = "App.accentColorHex"
         static let polishEnabled = "Polish.enabled"
         static let polishPromptIsCustomised = "Polish.promptIsCustomised"
@@ -331,7 +367,12 @@ final class PreferencesStore: ObservableObject {
         let storedHex = defaults.string(forKey: Key.accentHex)
         let storedLang = defaults.string(forKey: Key.selectedLanguageCode)
 
-        if let storedModel, ModelCatalog.model(id: storedModel) != nil {
+        // A custom imported model is not in the catalog but is valid while
+        // it is still on disk — without the second check it was replaced by
+        // the recommended model on every launch.
+        if let storedModel,
+           ModelCatalog.model(id: storedModel) != nil
+            || AppSupportPaths.isModelDownloaded(storedModel) {
             self.activeModelID = storedModel
             self.didCompleteFirstRun = storedDidRun
         } else {
@@ -358,6 +399,9 @@ final class PreferencesStore: ObservableObject {
 
         // Accent is always present (defaulted) so the app paints sensibly on a
         // fresh install before the user has visited the picker.
+        self.reducePillMotion = defaults.bool(forKey: Key.reducePillMotion)
+        self.pillStyle = PillStyle(rawValue: defaults.string(forKey: Key.pillStyle) ?? "") ?? .velvetFold
+        self.pillSize = PillSize(rawValue: defaults.string(forKey: Key.pillSize) ?? "") ?? .standard
         self.accentHex = storedHex ?? Self.defaultAccentHex
 
         // Polish defaults: off, prompt at baseline. The customPrompt slot is

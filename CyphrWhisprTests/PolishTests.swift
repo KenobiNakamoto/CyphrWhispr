@@ -294,3 +294,18 @@ final class PreferencesStorePolishTests: XCTestCase {
         XCTAssertFalse(prefs.polishPromptIsCustomised)
     }
 }
+
+final class CleanupDeadlineTests: XCTestCase {
+    func testDeadlineDoesNotWaitForUncooperativeModel() async {
+        let start = Date()
+        let outcome = await FoundationModelsCleaner.withDeadline(timeout: 0.02) {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+                    continuation.resume(returning: PolishOutcome.cleaned("late result"))
+                }
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.4)
+        guard case .rejected = outcome else { return XCTFail("Expected timeout") }
+    }
+}

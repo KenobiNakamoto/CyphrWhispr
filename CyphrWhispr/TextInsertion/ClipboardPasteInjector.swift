@@ -64,9 +64,11 @@ struct ClipboardPasteInjector {
         }
         let snapshot = PasteboardSnapshot.capture(from: pasteboard)
         PasteboardSnapshot.writeTranscription(text, to: pasteboard)
+        defer {
+            usleep(postPasteDelay)
+            snapshot.restore(to: pasteboard)
+        }
         try simulateCmdV()
-        usleep(postPasteDelay)
-        snapshot.restore(to: pasteboard)
     }
 
     // MARK: - Live typing (no clipboard restore — caller handles it)

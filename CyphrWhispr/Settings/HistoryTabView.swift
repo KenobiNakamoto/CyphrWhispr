@@ -26,37 +26,27 @@ struct HistoryTabView: View {
     @State private var query = ""
 
     /// Drives the destructive "clear all" confirmation dialog.
+    @State private var showStorage = false
     @State private var showClearConfirm = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                SectionHead3(
-                    title: "History",
-                    subtitle: "Every finished dictation is appended to an encrypted vault on "
-                        + "this Mac, unlocked by a 12-word recovery phrase. Searchable — and "
-                        + "it never leaves your device."
-                )
-
-                vaultCard
-
-                if prefs.historyEnabled {
-                    if let error = history.lastError {
-                        errorBanner(error)
+        SolarPage(title: "History", subtitle: "Save and search dictations in an encrypted vault on this Mac.") {
+            if prefs.historyEnabled {
+                if let error = history.lastError { errorBanner(error) }
+                if history.totalCount > 0 { searchField }
+                DisclosureGroup("Storage and recovery", isExpanded: $showStorage) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        vaultCard
+                        retentionCard
+                        footerActions
                     }
-                    if history.totalCount > 0 {
-                        searchField
-                    }
-                    entriesSection
-                    retentionCard
-                    footerActions
+                    .padding(.top, 16)
                 }
+                .font(.system(size: 15, weight: .semibold)).padding(.bottom, 22)
+                entriesSection
+            } else {
+                vaultCard
             }
-            .padding(.horizontal, 30)
-            .padding(.top, 26)
-            .padding(.bottom, 36)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .animation(.cwMain, value: prefs.historyEnabled)
         }
         // Defensive: if Settings somehow opened before AppCoordinator's
         // launch-time bootstrap ran, open the vault now. `bootstrap()`
@@ -75,9 +65,9 @@ struct HistoryTabView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This permanently erases every saved transcription from the encrypted "
-                 + "vault. Your recovery phrase is kept, so new dictations will still be "
-                 + "recorded. This cannot be undone.")
+            Text("This permanently erases every saved dictation and saved file transcript "
+                 + "from the encrypted vault. Your recovery phrase is kept, so new dictations "
+                 + "will still be recorded. This cannot be undone.")
         }
     }
 
@@ -88,18 +78,15 @@ struct HistoryTabView: View {
     private var vaultCard: some View {
         Card3(title: "Vault", meta: vaultMeta) {
             Row3(label: "Save dictation history",
-                 sub: "Append every finished dictation to an AES-256 encrypted database. "
-                    + "Off by default — recording is strictly opt-in.",
-                 isLast: !prefs.historyEnabled) {
-                Toggle3(isOn: enableBinding)
+                 sub: "Save each completed transcript. You can turn this off at any time.",
+                 isLast: !prefs.historyEnabled && !showRestoreRow) {
+                Toggle3(isOn: enableBinding, label: "Save dictation history")
             }
 
             if prefs.historyEnabled {
                 Row3(label: "Recovery phrase",
-                     sub: "The 12 words that decrypt this vault. Anyone with them can read "
-                        + "your history; without them it cannot be recovered — not even by "
-                        + "CyphrWhispr.",
-                     isLast: true) {
+                     sub: "Keep these 12 words private. Anyone with them can read your history. You need them to recover the vault.",
+                     isLast: !showRestoreRow) {
                     CWButton(title: "Reveal", variant: .ghost, indicator: .glyph("↗")) {
                         guard let phrase = history.recoveryPhrase else {
                             // Defensive — history is enabled but the
@@ -117,7 +104,24 @@ struct HistoryTabView: View {
                     }
                 }
             }
+
+            if showRestoreRow {
+                Row3(label: "Restore from recovery phrase",
+                     sub: "New Mac, reinstall, or a vault that no longer opens? Enter your "
+                        + "12 words. A wrong phrase changes nothing.",
+                     isLast: true) {
+                    CWButton(title: "Restore…", variant: .ghost, indicator: .glyph("↺")) {
+                        RestoreSheetPresenter.present(prefs: prefs)
+                    }
+                }
+            }
         }
+    }
+
+    /// Restore is offered while History is off, and while it is on but the
+    /// vault failed to open (e.g. the Keychain phrase no longer matches).
+    private var showRestoreRow: Bool {
+        !prefs.historyEnabled || (!history.isReady && history.lastError != nil)
     }
 
     /// Card-header summary: off / encrypted-and-empty / count.
@@ -160,7 +164,7 @@ struct HistoryTabView: View {
     private func errorBanner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Text("!")
-                .font(CWFont.mono(size: CWFont.s12, weight: .bold))
+                .font(CWFont.body(size: CWFont.s12, weight: .bold))
                 .foregroundColor(.cwDanger)
                 .frame(width: 18, height: 18)
                 .background(
@@ -170,7 +174,7 @@ struct HistoryTabView: View {
                             .stroke(Color.cwDanger.opacity(0.45), lineWidth: 1))
                 )
             Text(message)
-                .font(CWFont.mono(size: CWFont.s12, weight: .regular))
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
                 .foregroundColor(.cwFg2)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -197,7 +201,7 @@ struct HistoryTabView: View {
                 .foregroundColor(.cwFg3)
             TextField("Search transcriptions", text: $query)
                 .textFieldStyle(.plain)
-                .font(CWFont.mono(size: CWFont.s12, weight: .regular))
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
                 .foregroundColor(.cwFg1)
             if !query.isEmpty {
                 Button { query = "" } label: {
@@ -206,6 +210,7 @@ struct HistoryTabView: View {
                         .foregroundColor(.cwFg3)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
             }
         }
         .padding(.horizontal, 13)
@@ -266,12 +271,12 @@ struct HistoryTabView: View {
                     .font(.system(size: 26, weight: .regular))
                     .foregroundColor(.cwFg3)
                 Text(searching ? "No matches" : "No transcriptions yet")
-                    .font(CWFont.mono(size: CWFont.s13, weight: .medium))
+                    .font(CWFont.body(size: CWFont.s13, weight: .medium))
                     .foregroundColor(.cwFg1)
                 Text(searching
                      ? "No saved transcription contains “\(query)”."
                      : "Finished dictations will appear here — encrypted, and only on this Mac.")
-                    .font(CWFont.mono(size: CWFont.s11, weight: .regular))
+                    .font(CWFont.body(size: CWFont.s11, weight: .regular))
                     .foregroundColor(.cwFg3)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -361,7 +366,7 @@ struct HistoryTabView: View {
         } label: {
             HStack(spacing: 8) {
                 Text(format(value.wrappedValue))
-                    .font(CWFont.mono(size: CWFont.s12, weight: .medium))
+                    .font(CWFont.body(size: CWFont.s12, weight: .medium))
                     .foregroundColor(.cwFg1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
@@ -394,7 +399,7 @@ struct HistoryTabView: View {
             }
             Spacer()
             if history.totalCount > 0 {
-                CWButton(title: "Clear history",
+                CWButton(title: "Delete all history",
                          variant: .danger,
                          indicator: .glyph("⌫")) {
                     showClearConfirm = true
@@ -523,9 +528,178 @@ enum RecoveryPhraseSheetPresenter {
     /// Walk every visible NSWindow and find the one hosting the Settings UI.
     /// The Settings window is the only one carrying the
     /// `CyphrWhispr — Settings` title, so a title-prefix match is reliable.
-    private static func settingsHostWindow() -> NSWindow? {
+    static func settingsHostWindow() -> NSWindow? {
         NSApp.windows.first { window in
             window.isVisible && window.title.hasPrefix("CyphrWhispr — Settings")
+        }
+    }
+}
+
+// MARK: - Restore sheet presenter
+//
+// Same AppKit `beginSheet` route as the recovery-phrase sheet, for the same
+// reason: SwiftUI `.sheet` misplaces itself on this Settings window.
+
+@MainActor
+enum RestoreSheetPresenter {
+    static func present(prefs: PreferencesStore) {
+        guard let parent = RecoveryPhraseSheetPresenter.settingsHostWindow(),
+              parent.attachedSheet == nil else { return }
+
+        let sheetWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 468, height: 420),
+            styleMask: [.borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        sheetWindow.appearance = NSAppearance(named: .darkAqua)
+        sheetWindow.backgroundColor = NSColor(SettingsDesign.pageBackground)
+        sheetWindow.isOpaque = true
+
+        let dismiss: () -> Void = { [weak parent, weak sheetWindow] in
+            guard let parent, let sheetWindow else { return }
+            parent.endSheet(sheetWindow)
+        }
+        sheetWindow.contentViewController = NSHostingController(
+            rootView: RestoreSheet(onDismiss: dismiss).environmentObject(prefs)
+        )
+
+        // Esc closes the sheet, as on the recovery-phrase sheet.
+        var escapeMonitor: Any?
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak sheetWindow] event in
+            guard event.keyCode == 53, let sw = sheetWindow, event.window === sw else { return event }
+            dismiss()
+            return nil
+        }
+        parent.beginSheet(sheetWindow) { _ in
+            if let token = escapeMonitor { NSEvent.removeMonitor(token) }
+            escapeMonitor = nil
+        }
+    }
+}
+
+// MARK: - Restore sheet
+
+/// Enter the 12-word phrase and, optionally, pick a backup `vault.db`.
+/// All checks happen in `HistoryService.restore` before anything changes.
+private struct RestoreSheet: View {
+    let onDismiss: () -> Void
+
+    @EnvironmentObject private var prefs: PreferencesStore
+    @State private var phrase = ""
+    @State private var vaultFile: URL?
+    @State private var isWorking = false
+    @State private var errorText: String?
+
+    private var wordCount: Int {
+        phrase.split(whereSeparator: { $0.isWhitespace }).count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 9) {
+                Text("↺")
+                    .font(CWFont.body(size: CWFont.s17, weight: .semibold))
+                    .foregroundColor(Color.cwAccent)
+                Text("Restore History")
+                    .font(CWFont.body(size: CWFont.s17, weight: .semibold))
+                    .foregroundColor(.cwFg1)
+            }
+
+            Text("Type or paste your 12-word recovery phrase, separated by spaces. "
+                 + "CyphrWhispr checks it against the vault before it changes anything.")
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
+                .foregroundColor(.cwFg2)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 9)
+
+            TextEditor(text: $phrase)
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
+                .foregroundColor(.cwFg1)
+                .scrollContentBackground(.hidden)
+                .autocorrectionDisabled()
+                .padding(8)
+                .frame(height: 84)
+                .background(
+                    RoundedRectangle(cornerRadius: CWRadius.md, style: .continuous)
+                        .fill(Color.black.opacity(0.22))
+                        .overlay(RoundedRectangle(cornerRadius: CWRadius.md, style: .continuous)
+                            .stroke(Color.cwBorder, lineWidth: 1))
+                )
+                .accessibilityLabel("Recovery phrase")
+                .padding(.top, 14)
+
+            Text("\(wordCount) of 12 words")
+                .font(CWFont.body(size: CWFont.s11, weight: .regular))
+                .foregroundColor(.cwFg2)
+                .padding(.top, 6)
+
+            HStack(spacing: 10) {
+                CWButton(title: vaultFile == nil ? "Use a backup vault file…" : "Change file…",
+                         variant: .ghost,
+                         indicator: .glyph("↗")) {
+                    chooseVaultFile()
+                }
+                Text(vaultFile?.lastPathComponent ?? "Optional. Default: the vault on this Mac.")
+                    .font(CWFont.body(size: CWFont.s11, weight: .regular))
+                    .foregroundColor(.cwFg2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.top, 14)
+
+            if let errorText {
+                Text(errorText)
+                    .font(CWFont.body(size: CWFont.s11, weight: .regular))
+                    .foregroundColor(.cwDanger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
+            }
+
+            HStack(spacing: 10) {
+                CWButton(title: "Cancel", variant: .ghost) { onDismiss() }
+                Spacer()
+                CWButton(title: isWorking ? "Checking…" : "Restore",
+                         variant: .primary,
+                         indicator: .glyph("›"),
+                         enabled: !isWorking && wordCount >= 12) {
+                    runRestore()
+                }
+            }
+            .padding(.top, 22)
+        }
+        .padding(26)
+        .frame(width: 468)
+        .background(SettingsDesign.pageBackground)
+        .preferredColorScheme(.dark)
+    }
+
+    private func chooseVaultFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a CyphrWhispr vault file (vault.db) from a backup."
+        if panel.runModal() == .OK {
+            vaultFile = panel.url
+        }
+    }
+
+    private func runRestore() {
+        isWorking = true
+        errorText = nil
+        let enteredPhrase = phrase
+        let file = vaultFile
+        Task { @MainActor in
+            do {
+                try await HistoryService.shared.restore(phrase: enteredPhrase, vaultFile: file)
+                phrase = ""
+                onDismiss()
+            } catch {
+                errorText = HistoryService.message(for: error)
+            }
+            isWorking = false
         }
     }
 }
@@ -573,6 +747,10 @@ private struct HistoryRow: View {
     @State private var copied = false
     @State private var isExpanded = false
 
+    /// Delete is two clicks: the first arms it for 3 s ("Confirm"), the
+    /// second deletes. A stray click on a hover control cannot erase an entry.
+    @State private var confirmingDelete = false
+
     // Heights of the transcript rendered unclamped vs. clamped to the collapsed
     // line limit, measured by hidden probes. Their difference is how we know the
     // text is truncated — and thus whether to offer the More/Less control —
@@ -593,21 +771,33 @@ private struct HistoryRow: View {
 
             HStack(spacing: 8) {
                 Text(Self.timeFormatter.string(from: record.createdAt))
-                    .font(CWFont.mono(size: CWFont.s11, weight: .regular))
+                    .font(CWFont.body(size: CWFont.s11, weight: .regular))
                     .foregroundColor(.cwFg3)
                 if let app = record.sourceApp, !app.isEmpty {
                     appChip(app)
                 }
                 Text("\(record.charCount) chars")
-                    .font(CWFont.mono(size: CWFont.s10, weight: .regular))
+                    .font(CWFont.body(size: CWFont.s10, weight: .regular))
                     .foregroundColor(.cwFg3)
                 Spacer(minLength: 0)
                 if isTruncated {
                     expandToggle
                 }
+                if hovering || confirmingDelete {
+                    deleteButton
+                }
                 if hovering || copied {
                     copyButton
                 }
+            }
+        }
+        .contextMenu {
+            Button("Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(record.text, forType: .string)
+            }
+            Button("Delete", role: .destructive) {
+                HistoryService.shared.deleteEntry(record.id)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -629,7 +819,7 @@ private struct HistoryRow: View {
     /// heights so `isTruncated` can decide whether the More control is needed.
     private var transcriptText: some View {
         Text(record.text)
-            .font(CWFont.mono(size: CWFont.s13, weight: .regular))
+            .font(CWFont.body(size: CWFont.s13, weight: .regular))
             .foregroundColor(.cwFg1)
             .lineLimit(isExpanded ? nil : Self.collapsedLineLimit)
             .textSelection(.enabled)
@@ -658,7 +848,7 @@ private struct HistoryRow: View {
     private func heightProbe<K: PreferenceKey>(lineLimit: Int?, key: K.Type) -> some View
         where K.Value == CGFloat {
         Text(record.text)
-            .font(CWFont.mono(size: CWFont.s13, weight: .regular))
+            .font(CWFont.body(size: CWFont.s13, weight: .regular))
             .lineLimit(lineLimit)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -671,12 +861,33 @@ private struct HistoryRow: View {
         Button {
             isExpanded.toggle()
         } label: {
-            Text(isExpanded ? "[ LESS ]" : "[ MORE ]")
-                .font(CWFont.mono(size: CWFont.s10, weight: .semibold))
+            Text(isExpanded ? "Show less" : "Show more")
+                .font(CWFont.body(size: CWFont.s10, weight: .semibold))
                 .tracking(0.8)
                 .foregroundColor(.cwFg2)
         }
         .buttonStyle(.plain)
+    }
+
+    private var deleteButton: some View {
+        Button {
+            if confirmingDelete {
+                HistoryService.shared.deleteEntry(record.id)
+            } else {
+                confirmingDelete = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    confirmingDelete = false
+                }
+            }
+        } label: {
+            Text(confirmingDelete ? "Confirm" : "Delete")
+                .font(CWFont.body(size: CWFont.s10, weight: .semibold))
+                .tracking(0.8)
+                .foregroundColor(confirmingDelete ? .cwDanger : .cwFg2)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(confirmingDelete ? "Confirm delete entry" : "Delete entry")
     }
 
     private var copyButton: some View {
@@ -689,8 +900,8 @@ private struct HistoryRow: View {
                 copied = false
             }
         } label: {
-            Text(copied ? "[ ✓ COPIED ]" : "[ COPY ]")
-                .font(CWFont.mono(size: CWFont.s10, weight: .semibold))
+            Text(copied ? "✓ Copied" : "Copy")
+                .font(CWFont.body(size: CWFont.s10, weight: .semibold))
                 .tracking(0.8)
                 .foregroundColor(copied ? .cwSuccess : .cwFg2)
         }
@@ -699,7 +910,7 @@ private struct HistoryRow: View {
 
     private func appChip(_ name: String) -> some View {
         Text(name)
-            .font(CWFont.mono(size: CWFont.s10, weight: .medium))
+            .font(CWFont.body(size: CWFont.s10, weight: .medium))
             .tracking(0.4)
             .foregroundColor(.cwFg2)
             .padding(.horizontal, 6)
@@ -737,10 +948,10 @@ private struct RecoveryPhraseSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 9) {
                 Text("⌗")
-                    .font(CWFont.mono(size: CWFont.s17, weight: .semibold))
-                    .foregroundColor(prefs.accent)
+                    .font(CWFont.body(size: CWFont.s17, weight: .semibold))
+                    .foregroundColor(Color.cwAccent)
                 Text(isFirstTime ? "Save your recovery phrase" : "Your recovery phrase")
-                    .font(CWFont.mono(size: CWFont.s17, weight: .semibold))
+                    .font(CWFont.body(size: CWFont.s17, weight: .semibold))
                     .foregroundColor(.cwFg1)
             }
 
@@ -748,7 +959,7 @@ private struct RecoveryPhraseSheet: View {
                  ? "These 12 words are the only key to your encrypted history. Write them "
                     + "down and store them offline, somewhere safe."
                  : "These 12 words decrypt your history vault. Keep them offline and private.")
-                .font(CWFont.mono(size: CWFont.s12, weight: .regular))
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
                 .foregroundColor(.cwFg2)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -817,7 +1028,7 @@ private struct RecoveryPhraseSheet: View {
                     + "your history. CyphrWhispr keeps no copy and cannot reset them."
                  : "Never type these words into a website or share them. They are stored "
                     + "in your macOS Keychain.")
-                .font(CWFont.mono(size: CWFont.s11, weight: .regular))
+                .font(CWFont.body(size: CWFont.s11, weight: .regular))
                 .foregroundColor(.cwFg2)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)

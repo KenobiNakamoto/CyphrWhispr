@@ -78,6 +78,61 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(recent.isEmpty)
     }
 
+    // MARK: - Single delete
+
+    func testDeleteOne_removesOnlyThatEntryAndItsSearchHit() async throws {
+        let store = try HistoryStore(vaultURL: vaultURL, mnemonic: mnemonicA)
+        let keep = try await store.insert(text: "keep this note", sourceApp: nil)
+        let drop = try await store.insert(text: "drop this memo", sourceApp: nil)
+
+        try await store.delete(id: drop.id)
+
+        let remaining = try await store.recent()
+        XCTAssertEqual(remaining.map(\.id), [keep.id])
+        // The FTS index must forget the deleted text too.
+        let hits = try await store.search("memo")
+        XCTAssertTrue(hits.isEmpty)
+    }
+
+    // MARK: - File transcripts
+
+    func testFileTranscript_roundTripReplaceAndDelete() async throws {
+        let store = try HistoryStore(vaultURL: vaultURL, mnemonic: mnemonicA)
+        let id = UUID().uuidString
+        let missing = try await store.fileTranscript(archiveID: id)
+        XCTAssertNil(missing)
+
+        try await store.saveFileTranscript(archiveID: id, payload: Data("v1".utf8))
+        try await store.saveFileTranscript(archiveID: id, payload: Data("v2".utf8))
+        let loaded = try await store.fileTranscript(archiveID: id)
+        XCTAssertEqual(loaded, Data("v2".utf8))
+
+        try await store.deleteFileTranscript(archiveID: id)
+        let afterDelete = try await store.fileTranscript(archiveID: id)
+        XCTAssertNil(afterDelete)
+    }
+
+    func testClearAll_alsoRemovesFileTranscripts() async throws {
+        let store = try HistoryStore(vaultURL: vaultURL, mnemonic: mnemonicA)
+        let id = UUID().uuidString
+        try await store.saveFileTranscript(archiveID: id, payload: Data("text".utf8))
+        try await store.clearAll()
+        let loaded = try await store.fileTranscript(archiveID: id)
+        XCTAssertNil(loaded)
+    }
+
+    func testFileTranscriptIsEncrypted_notPlaintext() async throws {
+        let needle = "FILE-NEEDLE-\(UUID().uuidString)"
+        do {
+            let store = try HistoryStore(vaultURL: vaultURL, mnemonic: mnemonicA)
+            try await store.saveFileTranscript(archiveID: UUID().uuidString,
+                                               payload: Data(needle.utf8))
+        }
+        let raw = try Data(contentsOf: vaultURL)
+        XCTAssertNil(raw.range(of: Data(needle.utf8)),
+                     "file transcript found in cleartext in the vault file")
+    }
+
     // MARK: - Persistence across reopen
 
     func testVaultPersists_acrossReopenWithSamePhrase() async throws {

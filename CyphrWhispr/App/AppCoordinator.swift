@@ -23,7 +23,7 @@ enum AppState: Equatable {
 @MainActor
 final class AppCoordinator {
     private(set) var state: AppState = .idle {
-        didSet { stateSubject.send(state) }
+        didSet { stateRevision += 1; stateSubject.send(state) }
     }
 
     let stateSubject = PassthroughSubject<AppState, Never>()
@@ -47,6 +47,11 @@ final class AppCoordinator {
     private static let polishTimeout: TimeInterval = 3.0
 
     private var cancellables = Set<AnyCancellable>()
+    private var finalizationTask: Task<Void, Never>?
+    private var startupTask: Task<Void, Never>?
+    private var sessionID = UUID()
+    private var stateRevision = 0
+
     private var streamConsumer: Task<Void, Never>?
     /// In-flight model switch task; we cancel an earlier switch if the user
     /// rapid-fires through a few options in Settings.
@@ -94,8 +99,8 @@ final class AppCoordinator {
     /// survives quit / relaunch. The first hotkey press on the very
     /// first run of the app plays the cinematic install animation
     /// (intro → compile rim → outro); every subsequent press — across
-    /// the same session AND across future launches — skips animation
-    /// entirely and the pill just pops up in its `.armed` state.
+    /// the same session AND across future launches — uses the short
+    /// entrance and starts in `.armed` immediately.
     ///
     /// Reset by deleting the UserDefaults key:
     ///   defaults delete com.cyphr.whispr cw.hasShownFirstInstallEver
@@ -161,6 +166,9 @@ final class AppCoordinator {
 
     func start() {
         statusItem.install()
+        statusItem.onCancelDictation = { [weak self] in
+            self?.endSession(restoreClipboard: true)
+        }
         statusItem.onQuit = { NSApp.terminate(nil) }
         statusItem.onTranscribeFile = { [weak self] url in
             self?.handleTranscribeFileRequest(url: url)
@@ -168,6 +176,12 @@ final class AppCoordinator {
 
         hotkey.onPress = { [weak self] in self?.handleHotkeyPress() }
         hotkey.onRelease = { [weak self] in self?.handleHotkeyRelease() }
+        // Toggle mode asks this on every press: a second press stops only a
+        // session that is actually capturing (spawning or streaming).
+        hotkey.isSessionActive = { [weak self] in
+            guard let self else { return false }
+            return self.state == .spawning || self.state == .streaming
+        }
         hotkey.install()
 
         audio.onLevel = { [weak self] level in
@@ -260,17 +274,20 @@ final class AppCoordinator {
         if warmupNeedsDownload {
             ModelDownloadStore.shared.begin(modelID: prefs.activeModelID)
         }
-        Task { [weak self] in
+        startupTask = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.whisper.warmUp()
+                try Task.checkCancellation()
                 await MainActor.run {
                     if warmupNeedsDownload {
                         ModelDownloadStore.shared.finish()
                     }
-                    self.state = .idle
+                    // A hotkey press may have started capture while the model loaded.
+                    if self.state == .loadingModel { self.state = .idle }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     if warmupNeedsDownload {
                         ModelDownloadStore.shared.finish()
@@ -281,9 +298,8 @@ final class AppCoordinator {
             }
         }
 
-        // Prompt for Accessibility on first launch so the user isn't surprised
-        // when paste injection fails.
-        _ = ClipboardPasteInjector.ensureAccessibilityTrusted(prompt: true)
+        // Onboarding owns permission guidance. Launching or retrying dictation
+        // must not repeatedly open macOS Accessibility permission dialogs.
 
         // Reopen the encrypted history vault if the user left history on in a
         // previous session. No-op (and no Keychain access) when it's off.
@@ -305,7 +321,11 @@ final class AppCoordinator {
         // hotkey press picks up the new value with no race window.
         Publishers.CombineLatest(prefs.$selectedLanguageCode,
                                  prefs.$activeModelID)
-            .compactMap { [weak prefs] _, _ in prefs?.effectiveLanguageCode }
+            .map { language, modelID in
+                // @Published emits before storage changes; use the emitted values.
+                if let model = ModelCatalog.model(id: modelID), !model.isMultilingual { return "en" }
+                return language
+            }
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] code in
@@ -319,7 +339,9 @@ final class AppCoordinator {
     /// previous in-flight switch. Safe to call from any thread; we hop to the
     /// main actor to mutate state.
     func switchModel(to modelID: String) {
+        startupTask?.cancel()
         modelSwitchTask?.cancel()
+        if state == .finalizing || state == .injecting { endSession(restoreClipboard: true) }
         // If the user is mid-recording, abandon the session — model changes
         // shouldn't silently corrupt the in-flight transcription.
         if case .streaming = state {
@@ -363,6 +385,10 @@ final class AppCoordinator {
         // dictation pill stays silent during downloads by direct user
         // direction — progress lives only in the Models list now.
         state = .loadingModel
+        // The startup / previous-switch task we just cancelled returns early
+        // on cancellation without calling `finish()`. Clear its progress here
+        // so its row doesn't stay stuck at "NN% Downloaded".
+        ModelDownloadStore.shared.finish()
         let switchNeedsDownload = !AppSupportPaths.isModelDownloaded(modelID)
         if switchNeedsDownload {
             ModelDownloadStore.shared.begin(modelID: modelID)
@@ -371,13 +397,15 @@ final class AppCoordinator {
             guard let self else { return }
             do {
                 try await self.whisper.loadModel(named: modelID)
+                try Task.checkCancellation()
                 await MainActor.run {
                     if switchNeedsDownload {
                         ModelDownloadStore.shared.finish()
                     }
-                    self.state = .idle
+                    if self.state == .loadingModel { self.state = .idle }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     if switchNeedsDownload {
                         ModelDownloadStore.shared.finish()
@@ -442,7 +470,7 @@ final class AppCoordinator {
         // and we now have a "spawning" state + spawn buffer to bridge the gap.
         guard state == .idle || state == .loadingModel else { return }
 
-        guard ClipboardPasteInjector.ensureAccessibilityTrusted(prompt: true) else {
+        guard ClipboardPasteInjector.ensureAccessibilityTrusted(prompt: false) else {
             state = .error("Accessibility permission required. Toggle CyphrWhispr OFF then ON in System Settings → Privacy & Security → Accessibility.")
             scheduleReturnToIdle()
             return
@@ -452,10 +480,7 @@ final class AppCoordinator {
         // choreography. It plays exactly ONCE in the app's lifetime —
         // the very first hotkey press on a fresh install when no
         // `cw.hasShownFirstInstallEver` flag exists in UserDefaults.
-        // Every subsequent press (later in the same session, in later
-        // sessions, across model switches, etc.) skips animation
-        // entirely: `pill.show()` is called and the pill pops up in
-        // its final `.armed` state with just a 0.18s alpha fade.
+        // Later presses use the short entrance without delaying capture.
         // Decision is frozen for the press via `installPathActive`.
         let useInstallPath = !hasShownFirstInstallEver
         installPathActive = useInstallPath
@@ -468,8 +493,14 @@ final class AppCoordinator {
         // Enter spawning state — audio capture starts immediately and
         // samples buffer locally. `state` stays `.spawning` regardless of
         // path; the pill phase carries the visual distinction.
+        sessionID = UUID()
         state = .spawning
         spawnBuffer.removeAll(keepingCapacity: true)
+        // Initialize readiness before scheduling presentation callbacks.
+        spawnAnimationDone = false
+        whisperWarmDone = false
+        installIntroDone = false
+        installOutroDone = false
         if useInstallPath {
             pill.showInstall()
         } else {
@@ -491,21 +522,14 @@ final class AppCoordinator {
             self.typedSoFar = ""
         }
 
-        // Reset readiness flags for the chosen path. spawnAnimationDone +
-        // whisperWarmDone gate the cinematic path; installIntroDone +
-        // installOutroDone gate the install path. We always reset all of
-        // them so cancelled-and-retried sessions start from a clean slate.
-        spawnAnimationDone = false
-        whisperWarmDone = false
-        installIntroDone = false
-        installOutroDone = false
-
         whisperWarmAwaiter?.cancel()
         whisperWarmAwaiter = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.whisper.warmUp()
+                try Task.checkCancellation()
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self.state = .error("Model load failed: \(error.localizedDescription)")
                     self.endSession(restoreClipboard: true)
@@ -600,21 +624,22 @@ final class AppCoordinator {
     /// `.streaming`. Caller MUST be on the main actor and MUST have verified
     /// `state == .spawning` (i.e. the user hasn't released the hotkey yet).
     private func beginStreaming() {
+        let id = sessionID
         streamConsumer = Task { [weak self] in
             guard let self else { return }
             let stream = await self.whisper.startStream()
-            for await update in stream {
-                self.applyTranscriptUpdate(update.text)
+            guard !Task.isCancelled, self.sessionID == id, self.state == .spawning else { return }
+            // Keep capture buffered until startStream has reset the backend.
+            while !self.spawnBuffer.isEmpty {
+                let buffered = self.spawnBuffer
+                self.spawnBuffer.removeAll(keepingCapacity: true)
+                await self.whisper.append(samples: buffered)
+                guard !Task.isCancelled, self.sessionID == id else { return }
             }
-        }
-        state = .streaming
-
-        // Drain whatever audio piled up during the spawn window.
-        let drained = spawnBuffer
-        spawnBuffer.removeAll(keepingCapacity: true)
-        if !drained.isEmpty {
-            Task { [whisper] in
-                await whisper.append(samples: drained)
+            self.state = .streaming
+            for await update in stream {
+                guard !Task.isCancelled, self.sessionID == id else { return }
+                self.applyTranscriptUpdate(update.text)
             }
         }
     }
@@ -645,13 +670,13 @@ final class AppCoordinator {
 
         guard state == .streaming else { return }
         state = .finalizing
-        // Drive the pill into its "processing / thinking" animation while the
-        // model finalises the transcription. The pill itself decides what that
-        // looks like (currently a left-to-right travelling wave on the bars).
-        pill.setPhase(.processing)
+        // Acknowledge the stop as soon as the input tap is disconnected.
+        // Decoding, optional cleanup and text insertion run under this cue.
         audio.stop()
+        pill.setPhase(.processing)
 
-        Task { [weak self] in
+        let id = sessionID
+        finalizationTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let finalRaw = try await self.whisper.finishStream()
@@ -660,8 +685,10 @@ final class AppCoordinator {
                 // (disabled, unavailable, timeout, model rejection) so the
                 // user always gets _something_ pasted.
                 let finalText = await self.polish(rawTranscript: finalRaw)
-                await MainActor.run { self.commitFinalText(finalText) }
+                guard !Task.isCancelled, self.sessionID == id else { return }
+                self.commitFinalText(finalText)
             } catch {
+                guard !Task.isCancelled, self.sessionID == id else { return }
                 await MainActor.run {
                     self.state = .error("Transcription failed: \(error.localizedDescription)")
                     self.endSession(restoreClipboard: true)
@@ -683,9 +710,7 @@ final class AppCoordinator {
     ///     typeDiff path backspaces out the streamed partials and leaves no
     ///     trace. This is the only case where we paste less than raw.
     ///
-    /// The pill stays in `.processing` (travelling-wave bars) for the whole
-    /// cleanup window. A dedicated polish-state pill animation can come later;
-    /// for now the user sees "still working" until the diff types.
+    /// The pill stays in the finishing state during cleanup.
     private func polish(rawTranscript raw: String) async -> String {
         guard prefs.polishEnabled else { return raw }
 
@@ -798,13 +823,14 @@ final class AppCoordinator {
         // is disabled. Privacy contract intact: nothing persisted to disk.
         LastTranscriptStore.shared.record(cleaned)
 
+        let id = sessionID
         typingQueue.async { [weak self] in
             guard let self else { return }
             // committingFinal: true → final delta is keystroke-typed, not
             // ⌘V-pasted, so the subsequent clipboard restore in
             // finalizeSession() can't race with a still-pending paste event.
             self.typeDiff(target: cleaned, committingFinal: true)
-            self.finalizeSession()
+            self.finalizeSession(id: id)
         }
 
         state = .injecting
@@ -821,7 +847,7 @@ final class AppCoordinator {
     /// top of the user's transcription. 500 ms covers Electron-class apps
     /// under load with comfortable margin and is still imperceptible at
     /// human-reaction-time scale.
-    private func finalizeSession() {
+    private func finalizeSession(id: UUID) {
         usleep(500_000)
         sessionClipboard?.restore()
         sessionClipboard = nil
@@ -829,6 +855,7 @@ final class AppCoordinator {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            guard self.sessionID == id else { return }
             self.pill.hide()
             self.state = .idle
         }
@@ -843,6 +870,16 @@ final class AppCoordinator {
     /// event queue. The sleep ensures it's been consumed before we overwrite
     /// the clipboard with the user's original content.
     private func endSession(restoreClipboard: Bool) {
+        sessionID = UUID()
+        finalizationTask?.cancel()
+        finalizationTask = nil
+        Task { [whisper] in await whisper.cancelStream() }
+        audio.stop()
+        whisperWarmAwaiter?.cancel()
+        whisperWarmAwaiter = nil
+        installRimTask?.cancel()
+        installRimTask = nil
+        spawnBuffer.removeAll(keepingCapacity: false)
         streamConsumer?.cancel()
         streamConsumer = nil
         pill.hide()
@@ -854,12 +891,24 @@ final class AppCoordinator {
                 self?.typedSoFar = ""
             }
         }
-        scheduleReturnToIdle()
+        // An error stays visible on the menu-bar icon for 2 s. A cancel the
+        // user asked for (second toggle press, early release, menu Cancel,
+        // model switch) is not an error: go straight back to idle so the
+        // next hotkey press is accepted at once. The clipboard restore above
+        // runs on the serial `typingQueue`, so a new session's clipboard
+        // capture still happens after it.
+        if case .error = state {
+            scheduleReturnToIdle()
+        } else {
+            state = .idle
+        }
     }
 
     private func scheduleReturnToIdle() {
+        let expectedRevision = stateRevision
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            self?.state = .idle
+            guard let self, self.stateRevision == expectedRevision else { return }
+            self.state = .idle
         }
     }
 }

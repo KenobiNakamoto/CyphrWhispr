@@ -79,6 +79,11 @@ actor HistoryStore {
             throw HistoryStoreError.wrongKey
         }
 
+        // Overwrite deleted content with zeros inside the (encrypted) file,
+        // so a deleted entry does not linger in free pages. Per-connection
+        // setting, so it is applied on every open.
+        try exec("PRAGMA secure_delete = ON;")
+
         try migrate()
     }
 
@@ -120,6 +125,15 @@ actor HistoryStore {
                 INSERT INTO entries_fts (entries_fts, rowid, text)
                     VALUES ('delete', old.id, old.text);
             END;
+
+            -- Full file transcripts (segments + timings) behind "Reopen" in
+            -- Settings → Transcribe. Kept here, encrypted, instead of plain
+            -- JSON on disk; nothing is kept while History is off.
+            CREATE TABLE IF NOT EXISTS file_transcripts (
+                archive_id  TEXT PRIMARY KEY,
+                payload     BLOB NOT NULL,
+                created_at  REAL NOT NULL
+            );
             """)
     }
 
@@ -151,9 +165,61 @@ actor HistoryStore {
                              charCount: text.count)
     }
 
-    /// Delete every entry. The FTS index is cleared by the delete triggers.
+    /// Delete one entry. The FTS index is updated by the delete trigger.
+    func delete(id: Int64) throws {
+        let statement = try prepare("DELETE FROM entries WHERE id = ?;")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, id)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw lastError() }
+    }
+
+    /// Delete every entry and every saved file transcript. The FTS index is
+    /// cleared by the delete triggers.
     func clearAll() throws {
-        try exec("DELETE FROM entries;")
+        try exec("DELETE FROM entries; DELETE FROM file_transcripts;")
+    }
+
+    // MARK: - File transcripts
+
+    /// Save (or replace) the encoded transcript for a recents entry.
+    func saveFileTranscript(archiveID: String, payload: Data) throws {
+        let statement = try prepare("""
+            INSERT OR REPLACE INTO file_transcripts (archive_id, payload, created_at)
+            VALUES (?, ?, ?);
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, archiveID, -1, Self.transient)
+        let bound = payload.withUnsafeBytes { buffer in
+            sqlite3_bind_blob(statement, 2, buffer.baseAddress, Int32(buffer.count), Self.transient)
+        }
+        guard bound == SQLITE_OK else { throw lastError() }
+        sqlite3_bind_double(statement, 3, Date().timeIntervalSince1970)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw lastError() }
+    }
+
+    /// The encoded transcript for `archiveID`, or nil if none is saved.
+    func fileTranscript(archiveID: String) throws -> Data? {
+        let statement = try prepare("SELECT payload FROM file_transcripts WHERE archive_id = ?;")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, archiveID, -1, Self.transient)
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            let count = Int(sqlite3_column_bytes(statement, 0))
+            guard count > 0, let bytes = sqlite3_column_blob(statement, 0) else { return Data() }
+            return Data(bytes: bytes, count: count)
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw lastError()
+        }
+    }
+
+    /// Remove the saved transcript for `archiveID`. No-op if absent.
+    func deleteFileTranscript(archiveID: String) throws {
+        let statement = try prepare("DELETE FROM file_transcripts WHERE archive_id = ?;")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, archiveID, -1, Self.transient)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw lastError() }
     }
 
     /// Apply a retention policy, deleting whatever falls outside it. Returns

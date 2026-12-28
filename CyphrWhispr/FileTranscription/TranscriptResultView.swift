@@ -21,7 +21,7 @@ struct TranscriptResultView: View {
 
     var body: some View {
         ZStack {
-            backdrop
+            Color.cwBg.ignoresSafeArea()
             VStack(spacing: 0) {
                 header
                 Rectangle().fill(Color.cwBorder).frame(height: 1)
@@ -35,25 +35,27 @@ struct TranscriptResultView: View {
     // MARK: - Header
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: CWSpace.s3) {
+            SolarMark().fill(Color.cwFg1).frame(width: 36, height: 18).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: CWSpace.s1) {
                 Text(service.sourceURL.lastPathComponent)
-                    .font(CWFont.mono(size: CWFont.s14, weight: .semibold))
+                    .font(CWFont.body(size: CWFont.s14, weight: .semibold))
                     .foregroundColor(.cwFg1)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(subtitleText)
-                    .font(CWFont.mono(size: CWFont.s11, weight: .regular))
+                    .font(CWFont.body(size: CWFont.s11, weight: .regular))
                     .foregroundColor(.cwFg3)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             Spacer()
-            statusBadge
+            statusBadge.padding(7).background(Color.cwBg, in: Capsule())
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 18)
-        .padding(.bottom, 14)
+        .padding(.horizontal, CWSpace.section)
+        .padding(.top, CWSpace.heading)
+        .padding(.bottom, CWSpace.s4)
+        .background(SolarBackdrop().overlay(Color.cwBg.opacity(0.38)))
     }
 
     @ViewBuilder private var statusBadge: some View {
@@ -99,11 +101,11 @@ struct TranscriptResultView: View {
     // MARK: - In-flight states
 
     private var progressView: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: CWSpace.heading) {
             Spacer()
             progressBar
             Text(progressCaption)
-                .font(CWFont.mono(size: CWFont.s12, weight: .regular))
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
                 .foregroundColor(.cwFg2)
             Spacer()
         }
@@ -115,19 +117,19 @@ struct TranscriptResultView: View {
         switch service.status {
         case .decoding(let p):
             ProgressView(value: p)
-                .tint(prefs.accent)
+                .tint(Color.cwAccent)
                 .frame(maxWidth: 320)
         case .transcribing(let p):
             // Determinate bar once the first segment lands; until then (model
             // load + first window) a spinner, since 0% would read as stuck.
             if p > 0 {
                 ProgressView(value: p)
-                    .tint(prefs.accent)
+                    .tint(Color.cwAccent)
                     .frame(maxWidth: 320)
             } else {
                 ProgressView()
                     .progressViewStyle(.circular)
-                    .tint(prefs.accent)
+                    .tint(Color.cwAccent)
                     .controlSize(.regular)
             }
         default:
@@ -161,21 +163,21 @@ struct TranscriptResultView: View {
             Text(transcript.plainText.isEmpty
                  ? "(No speech detected.)"
                  : transcript.plainText)
-                .font(CWFont.mono(size: CWFont.s13, weight: .regular))
+                .font(CWFont.body(size: 15, weight: .regular))
                 .foregroundColor(transcript.plainText.isEmpty ? .cwFg3 : .cwFg1)
                 .lineSpacing(4)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 22)
+                .padding(.horizontal, CWSpace.s6)
+                .padding(.vertical, CWSpace.section)
         }
         .frame(maxHeight: .infinity)
     }
 
     private func footer(_ transcript: FileTranscript) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: CWSpace.inset) {
             Text(footerStats(transcript))
-                .font(CWFont.mono(size: CWFont.s10, weight: .semibold))
+                .font(CWFont.body(size: CWFont.s10, weight: .semibold))
                 .tracking(1.4)
                 .foregroundColor(.cwFg3)
                 .lineLimit(1)
@@ -193,7 +195,7 @@ struct TranscriptResultView: View {
                 presentSavePanel(for: transcript)
             }
         }
-        .padding(.horizontal, 22)
+        .padding(.horizontal, CWSpace.section)
         .padding(.vertical, 14)
     }
 
@@ -227,14 +229,14 @@ struct TranscriptResultView: View {
             } label: {
                 HStack(spacing: 5) {
                     Text("LANG")
-                        .font(CWFont.mono(size: CWFont.s10, weight: .semibold))
+                        .font(CWFont.body(size: CWFont.s10, weight: .semibold))
                         .tracking(1.4)
                         .foregroundColor(.cwFg3)
                     Text(currentLanguageLabel)
-                        .font(CWFont.mono(size: CWFont.s11, weight: .semibold))
+                        .font(CWFont.body(size: CWFont.s11, weight: .semibold))
                         .foregroundColor(.cwFg1)
                     Text("⌄")
-                        .font(CWFont.mono(size: CWFont.s11, weight: .regular))
+                        .font(CWFont.body(size: CWFont.s11, weight: .regular))
                         .foregroundColor(.cwFg3)
                 }
             }
@@ -275,18 +277,18 @@ struct TranscriptResultView: View {
     // MARK: - Failure state
 
     private func failureView(_ message: String) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: CWSpace.s3) {
             Text("Transcription failed")
-                .font(CWFont.mono(size: CWFont.s14, weight: .semibold))
+                .font(CWFont.body(size: CWFont.s14, weight: .semibold))
                 .foregroundColor(.cwDanger)
             Text(message)
-                .font(CWFont.mono(size: CWFont.s12, weight: .regular))
+                .font(CWFont.body(size: CWFont.s12, weight: .regular))
                 .foregroundColor(.cwFg2)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, CWSpace.s6)
         .padding(.top, 28)
     }
 
@@ -306,20 +308,6 @@ struct TranscriptResultView: View {
 
     // MARK: - Backdrop
     //
-    // Same recipe as `OnboardingView.backdrop` — flat gradient with a soft
-    // accent glow. Reads consistently with the Settings/Onboarding windows.
-
-    @ViewBuilder private var backdrop: some View {
-        ZStack {
-            LinearGradient.cwBackdrop
-            Circle().fill(prefs.accent.opacity(0.08))
-                .frame(width: 480, height: 480).blur(radius: 110)
-                .offset(x: 120, y: -180)
-        }
-        .allowsHitTesting(false)
-        .ignoresSafeArea()
-    }
-
     // MARK: - Actions
 
     private func copyToPasteboard(_ text: String) {

@@ -2,7 +2,7 @@
 
 > Local, private, fast speech-to-text for any text field on your Mac.
 
-CyphrWhispr is a native macOS menu-bar app that adds Wispr-Flow-style dictation to **every** text field on your system. Press a global hotkey, a sleek black pill appears at the bottom of the screen, you speak, you release the key — and the transcription pastes at your cursor. No cloud round-trip, no account, no subscription. Whisper runs locally on Apple Silicon via [WhisperKit](https://github.com/argmaxinc/WhisperKit).
+CyphrWhispr is a native macOS menu-bar app that adds Wispr-Flow-style dictation to **every** text field on your system. Use a shortcut to start dictating. Release it in Hold mode or press it again in Toggle mode. The pill shows “Finishing” until the transcript is ready to paste at your cursor. No cloud round-trip, no account, no subscription. Whisper runs locally on Apple Silicon via [WhisperKit](https://github.com/argmaxinc/WhisperKit).
 
 The pill is the signature visual moment: a solid-black capsule with an animated comet of light orbiting its rim, a live waveform that reacts to what you're actually saying, and a comet color you pick yourself.
 
@@ -31,14 +31,13 @@ If you want to use it today: clone, run from Xcode, you're done in five minutes.
 ## Features
 
 - **Global hotkey** — default `⌥Space`, fully rebindable in Settings (powered by [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts) so chord conflicts surface cleanly)
-- **Live waveform** that actually reacts to your voice — three independent sine jitters mixed by a center-weighted envelope so loud speech makes the middle bars punch tall and quiet rooms stay calm
-- **Animated comet rim** — a soft conic-gradient sweep that orbits the pill capsule at a fixed cadence, with the bright core being your chosen accent color
-- **User-controlled accent** — pick from six curated presets (Violet, Magenta, Crimson, Amber, Mint, Cobalt) or use the system color picker. Repaints every accent in the app live: tab pill, model radio dial, rim halo, badge tints
+- **Solar Flux** pairs a reactive seven-bar waveform with a gold rim and moving refracted light. Choose a size, replay a simulated session or reduce motion under **Settings → Pill**.
+- **Menu bar controls** for activation, pill size, model and language. Right-click for the native macOS menu.
 - **Local Whisper** via WhisperKit — Core ML / MLX accelerated on Apple Silicon
 - **Hardware-aware model recommendation** — first launch profiles your chip + RAM and picks an appropriate Whisper tier
 - **Custom model import** — drop any converted Core ML Whisper bundle into `~/Library/Application Support/CyphrWhispr/models/` (or pick via the Import button)
 - **Clipboard-preserving paste** — snapshots all pasteboard items + types and restores them after pasting; transcription content is marked `TransientType`/`ConcealedType` so clipboard managers (Raycast, Alfred, Paste) don't archive it
-- **Encrypted history (opt-in)** — turn it on and every dictation is appended to an AES-256 [SQLCipher](https://www.zetetic.net/sqlcipher/) vault on your Mac, unlocked by a 12-word BIP-39 recovery phrase. Browse it grouped by day, search it instantly with SQLite FTS5. Off by default; the phrase lives in your login Keychain so the vault opens automatically and never round-trips to the cloud
+- **Encrypted history (opt-in)** — turn it on and every dictation is appended to an AES-256 [SQLCipher](https://www.zetetic.net/sqlcipher/) vault on your Mac, unlocked by a 12-word BIP-39 recovery phrase. Browse it grouped by day, search it instantly with SQLite FTS5, delete single entries, and restore it on a new Mac from the 12 words. Saved file transcripts live in the same vault; with History off nothing is kept. Off by default; the phrase lives in your login Keychain so the vault opens automatically and never round-trips to the cloud
 - **Menu-bar only** — no Dock icon, no app switcher entry, `LSUIElement = true`
 - **Resizable Settings window** with persistent size and position
 
@@ -76,7 +75,7 @@ CyphrWhispr/
 ├── TextInsertion/          Clipboard-paste injector + multi-type snapshot
 ├── Hardware/               sysctl-based chip/RAM profiler + recommender
 ├── History/                Encrypted SQLCipher vault, BIP-39 keys, FTS5 search
-├── Settings/               SwiftUI Settings tabs (General / Shortcut / Models / Polish / History / Customization / About)
+├── Settings/               SwiftUI Settings tabs (Dictation / Pill / Models / Text cleanup / Files / History / General / About)
 └── Resources/              Info.plist, entitlements, asset catalog
 ```
 
@@ -140,7 +139,7 @@ Then `xcodegen generate` and rebuild.
 
 On first run the app asks for:
 
-- **Microphone** — to capture audio while you hold the hotkey. Required.
+- **Microphone** — to capture audio during dictation. Required.
 - **Accessibility** — to synthesize the ⌘V keystroke into the focused app. Required for paste-at-cursor.
 
 Both prompts are launched by the OS at the moment they're needed. Deny → the app degrades gracefully (you can re-enable from System Settings → Privacy & Security).
@@ -149,7 +148,7 @@ Both prompts are launched by the OS at the moment they're needed. Deny → the a
 
 ## Choosing a Whisper model
 
-First launch profiles your chip + RAM and recommends a Whisper tier (the recommendation banner in **Settings → Models** explains why). You can switch at any time — the active model live-reloads in the background, no restart.
+First launch profiles your chip + RAM and recommends a Whisper tier (see **Settings → Models** for the recommendation). You can switch at any time — the active model live-reloads in the background, no restart.
 
 | Chip | RAM | Recommended | Approx size | Speed |
 |---|---|---|---|---|
@@ -163,17 +162,19 @@ Defaults are `.en` English-only variants. Switch to multilingual `large-v3` in S
 
 ### Custom models
 
-Drop any converted Core ML Whisper bundle into `~/Library/Application Support/CyphrWhispr/models/<your-model-name>/` and it shows up in the Models tab marked **CUSTOM**. Or click **Import custom…** and pick the folder.
+Drop any converted Core ML Whisper bundle into `~/Library/Application Support/CyphrWhispr/models/<your-model-name>/` and it shows up in the Models tab marked **CUSTOM**. Or click **Import…** and pick the folder.
 
 You can convert a HuggingFace Whisper model to Core ML using [WhisperKit's CLI](https://github.com/argmaxinc/WhisperKit#tools).
 
 ---
 
-## Customizing the look
+## Solar Flux
 
-Open **Settings → About → Accent color** and pick a swatch (or use the system picker for a custom hex). The choice repaints everything that draws an accent — Settings tabs, model radio dial, the pill's comet halo, badge tints — live, no restart. Persisted to UserDefaults.
+Open **Settings → Dictation** to change the global shortcut, switch between Hold and Toggle, or choose a language. **Settings → General → Review setup** checks access and shows the selected speech model.
 
-If you want to change the *fixed* parts of the design (background gradient, card surfaces, text shades), edit `CyphrWhispr/Settings/SettingsDesign.swift` — every Settings view reads from there.
+Use **Settings → Pill** to preview Listening, Pause and Finishing with simulated audio. Velvet Fold uses Metal to render liquid light. Reduced motion also follows the macOS accessibility preference. Classic keeps the custom rim colour and acts as the fallback when Metal is unavailable.
+
+The shared colour and typography settings live in `CyphrWhispr/Settings/SettingsDesign.swift`. The app and menu share the split sun in `SolarBrand.swift` and the horizon artwork in `Resources/SolarHorizon.jpg`.
 
 ---
 

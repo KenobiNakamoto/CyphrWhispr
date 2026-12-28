@@ -45,6 +45,8 @@ protocol WhisperEngine: AnyObject, Sendable {
     /// Mark the session complete and produce the final transcription.
     func finishStream() async throws -> String
 
+    func cancelStream() async
+
     /// Install a callback that fires periodically while a model variant is
     /// being downloaded over the network (i.e. when `warmUp()` or
     /// `loadModel(named:)` hits a variant that isn't cached yet). Argument

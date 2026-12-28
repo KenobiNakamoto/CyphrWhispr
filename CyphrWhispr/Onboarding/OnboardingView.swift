@@ -1,21 +1,8 @@
 import SwiftUI
 import AppKit
+import KeyboardShortcuts
 
-/// First-run welcome window content. Single-page checklist showing the four
-/// items a new user benefits from setting up — microphone + accessibility
-/// permissions, the recommended Whisper model, and the dictation hotkey.
-///
-/// Layout fits the fixed 520×640 window without needing to scroll on a normal
-/// install; a `ScrollView` is in place so the page tolerates display scaling
-/// without clipping. Backdrop ignores the safe area to reach under the
-/// transparent title bar — same trick `SettingsView` uses — while the
-/// content respects the native 28pt safe-area inset so nothing scrolls into
-/// the traffic-light zone.
-///
-/// All four rows are live: the permission rows reflect the OS state via a
-/// 1Hz `PermissionsProbe`, the model row checks `AppSupportPaths` on appear
-/// and again after a download is kicked off, and the hotkey row links into
-/// Settings → Shortcut.
+/// The same live checklist is available on first launch and from Settings.
 struct OnboardingView: View {
     @EnvironmentObject private var prefs: PreferencesStore
     @StateObject private var permissions = PermissionsProbe()
@@ -26,6 +13,25 @@ struct OnboardingView: View {
     /// 5-minute poll timeout fires.
     @State private var isDownloadingRecommended = false
 
+    /// Set when the 5-minute download poll gives up, so the row can say so
+    /// instead of silently falling back to the Download button.
+    @State private var downloadTimedOut = false
+
+    /// The user's real hotkey, e.g. "⌥Space". Read on each render: the
+    /// Shortcut row links into Settings, and the window re-renders on the
+    /// 1 Hz permission probe, so a rebind shows up within a second.
+    private var hotkeyText: String {
+        KeyboardShortcuts.getShortcut(for: .toggleDictation)?.description ?? "not set"
+    }
+
+    /// "hold" / "press" phrasing that matches the activation mode.
+    private var dictateHowTo: String {
+        switch prefs.activationMode {
+        case .pushToTalk: return "Hold \(hotkeyText), speak, then release."
+        case .toggle:     return "Press \(hotkeyText), speak, then press it again."
+        }
+    }
+
     /// Hardware profile is fixed per launch; capture once.
     private let profile = HardwareProfiler.profile()
 
@@ -33,21 +39,12 @@ struct OnboardingView: View {
         ModelRecommender.recommend(for: profile)
     }
 
-    private var recommendedDownloaded: Bool {
-        AppSupportPaths.isModelDownloaded(recommendedModel.id)
+    private var activeInstalled: Bool {
+        inventory.rows.contains { $0.id == prefs.activeModelID && $0.isDownloaded }
     }
 
-    /// At least one model is on disk somewhere (recommended, custom, or the
-    /// bundled `small.en` fallback). The bundled model means the app works
-    /// out of the box; the recommended one is an upgrade.
-    private var anyModelDownloaded: Bool {
-        inventory.rows.contains { $0.isDownloaded }
-    }
-
-    /// Mic + Accessibility are the only true blockers for dictation; the
-    /// bundled model means transcription works without an explicit download.
     private var readyToDictate: Bool {
-        permissions.bothGranted
+        permissions.bothGranted && activeInstalled && KeyboardShortcuts.getShortcut(for: .toggleDictation) != nil
     }
 
     var body: some View {
@@ -57,10 +54,10 @@ struct OnboardingView: View {
 
                 Card3(title: "Setup",
                       meta: readyToDictate ? "ready" : "in progress") {
-                    microphoneRow
-                    accessibilityRow
+                    PermissionRows(permissions: permissions)
                     modelRow
                     hotkeyRow
+                    activationRow
                 }
 
                 if readyToDictate {
@@ -71,11 +68,15 @@ struct OnboardingView: View {
                 footer
             }
             .padding(.horizontal, 28)
-            .padding(.top, 26)
-            .padding(.bottom, 24)
+            .padding(.top, CWSpace.hero)
+            .padding(.bottom, CWSpace.s6)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background { backdrop }
+        .background(Color.cwBg.ignoresSafeArea())
+        .foregroundStyle(Color.cwFg1).tint(Color.cwAccent)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            inventory.refresh()
+        }
         .preferredColorScheme(.dark)
         .onAppear {
             permissions.start()
@@ -87,129 +88,44 @@ struct OnboardingView: View {
     // MARK: - Header
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Welcome to CyphrWhispr")
-                .font(CWFont.mono(size: CWFont.s22, weight: .semibold))
-                .foregroundColor(.cwFg1)
-            Text("Privacy-first, on-device dictation. A few things to set up, then "
-                + "press your hotkey and watch words land at your cursor.")
-                .font(CWFont.mono(size: CWFont.s13, weight: .regular))
-                .foregroundColor(.cwFg2)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 7) {
+            SolarLockup(size: 28)
+            Text("Your voice, in writing.").font(.system(size: 16))
         }
-        .padding(.bottom, 18)
-    }
-
-    // MARK: - Rows
-
-    private var microphoneRow: some View {
-        Row3(label: "Microphone access",
-             sub: microphoneSub) {
-            switch permissions.microphone {
-            case .granted:
-                CWToken(text: "granted",
-                        variant: .downloaded,
-                        indicator: .glyph("✓"))
-            case .notDetermined:
-                CWButton(title: "Request access", variant: .primary) {
-                    permissions.requestMicrophone()
-                }
-            case .denied:
-                CWButton(title: "Open Settings",
-                         variant: .ghost,
-                         indicator: .glyph("↗")) {
-                    permissions.openMicrophoneSystemSettings()
-                }
-            }
-        }
-    }
-
-    private var microphoneSub: String {
-        switch permissions.microphone {
-        case .granted:
-            return "We can capture audio while you hold the hotkey."
-        case .notDetermined:
-            return "Required to hear what you say during dictation."
-        case .denied:
-            return "Re-enable Microphone for CyphrWhispr in System Settings → "
-                + "Privacy & Security → Microphone."
-        }
-    }
-
-    private var accessibilityRow: some View {
-        Row3(label: "Accessibility access",
-             sub: accessibilitySub) {
-            switch permissions.accessibility {
-            case .granted:
-                CWToken(text: "granted",
-                        variant: .downloaded,
-                        indicator: .glyph("✓"))
-            case .missing:
-                CWButton(title: "Open Settings",
-                         variant: .primary,
-                         indicator: .glyph("↗")) {
-                    permissions.openAccessibilitySystemSettings()
-                }
-            }
-        }
-    }
-
-    private var accessibilitySub: String {
-        switch permissions.accessibility {
-        case .granted:
-            return "We can paste the transcript at your cursor in any app."
-        case .missing:
-            return "Required so CyphrWhispr can synthesise ⌘V and drop text "
-                + "where you're typing. Tick the CyphrWhispr checkbox in "
-                + "Privacy & Security → Accessibility."
-        }
+        .padding(CWSpace.section).frame(maxWidth: .infinity, alignment: .leading)
+        .background(SolarBackdrop()).clipShape(RoundedRectangle(cornerRadius: CWRadius.lg))
+        .padding(.bottom, CWSpace.section)
     }
 
     private var modelRow: some View {
-        Row3(label: "Whisper model",
-             sub: modelSub) {
-            if isDownloadingRecommended {
-                CWToken(text: "downloading", variant: .info, indicator: .block)
-            } else if recommendedDownloaded {
-                CWToken(text: "ready",
-                        variant: .downloaded,
-                        indicator: .glyph("✓"))
+        Row3(label: "Speech model", sub: modelSub) {
+            if activeInstalled {
+                CWToken(text: "Ready", variant: .downloaded, indicator: .glyph("✓"))
+            } else if isDownloadingRecommended {
+                CWToken(text: "Downloading", variant: .info, indicator: .block)
+            } else if inventory.rows.contains(where: { $0.isDownloaded }) {
+                CWButton(title: "Choose model", variant: .ghost) { SettingsView.open(.models) }
             } else {
-                CWButton(title: "Download",
-                         variant: anyModelDownloaded ? .ghost : .primary,
-                         indicator: .glyph("↓")) {
-                    downloadRecommended()
-                }
+                CWButton(title: "Download", indicator: .glyph("↓")) { downloadRecommended() }
             }
         }
     }
 
     private var modelSub: String {
-        let sizeStr = ByteCountFormatter.string(
-            fromByteCount: Int64(recommendedModel.approxSizeMB) * 1_048_576,
-            countStyle: .file
-        )
-        if isDownloadingRecommended {
-            return "Fetching \(recommendedModel.displayName) (\(sizeStr)) — this "
-                + "can take a minute on a fresh install."
+        if activeInstalled { return prefs.activeModelName }
+        if downloadTimedOut { return "The download timed out. Check your connection and try again." }
+        if !isDownloadingRecommended && inventory.rows.contains(where: { $0.isDownloaded }) {
+            return "Select an installed model or download \(prefs.activeModelName)."
         }
-        if recommendedDownloaded {
-            return "\(recommendedModel.displayName) — picked for your Mac (\(profile.displayName), "
-                + "\(profile.ramGB) GB)."
-        }
-        if anyModelDownloaded {
-            return "You're running on the bundled fallback. Optional upgrade: "
-                + "\(recommendedModel.displayName) (\(sizeStr))."
-        }
-        return "Recommended for your Mac: \(recommendedModel.displayName) (\(sizeStr))."
+        let size = ByteCountFormatter.string(fromByteCount: Int64(recommendedModel.approxSizeMB) * 1_048_576,
+                                             countStyle: .file)
+        return "\(recommendedModel.displayName) · \(size)"
     }
 
     private var hotkeyRow: some View {
-        Row3(label: "Hotkey",
-             sub: "Default: ⌥Space. Change it any time in Settings → Shortcut.",
-             isLast: true) {
-            CWButton(title: "Configure",
+        Row3(label: "Shortcut   \(hotkeyText)",
+             sub: "Change your shortcut in Dictation.") {
+            CWButton(title: "Change",
                      variant: .ghost,
                      indicator: .glyph("›")) {
                 openShortcutTab()
@@ -217,26 +133,42 @@ struct OnboardingView: View {
         }
     }
 
+    /// Hold-to-talk vs press-to-start, chosen up front so the first
+    /// dictation behaves the way the user expects.
+    private var activationRow: some View {
+        Row3(label: "How to dictate",
+             sub: dictateHowTo,
+             isLast: true) {
+            Segmented3(
+                value: Binding(
+                    get: { prefs.activationMode },
+                    set: { prefs.activationMode = $0 }
+                ),
+                options: [(PreferencesStore.ActivationMode.pushToTalk, "Hold"),
+                          (PreferencesStore.ActivationMode.toggle, "Toggle")]
+            )
+        }
+    }
+
     // MARK: - Ready banner + footer
 
     private var readyBanner: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: CWSpace.inset) {
             Text("✓")
-                .font(CWFont.mono(size: CWFont.s17, weight: .semibold))
+                .font(CWFont.body(size: CWFont.s17, weight: .semibold))
                 .foregroundColor(.cwSuccess)
-            Text("You're set. Press ⌥Space anywhere on your Mac to dictate.")
-                .font(CWFont.mono(size: CWFont.s13, weight: .medium))
+            Text("You're set. \(dictateHowTo) Text appears at your cursor in any app.")
+                .font(CWFont.body(size: CWFont.s13, weight: .medium))
                 .foregroundColor(.cwFg1)
             Spacer()
         }
-        .padding(.top, 18)
+        .padding(.top, CWSpace.heading)
     }
 
     private var footer: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text("Closing this window marks onboarding done. Re-open from "
-                + "About → Show onboarding again.")
-                .font(CWFont.mono(size: CWFont.s11, weight: .regular))
+        HStack(alignment: .center, spacing: CWSpace.s3) {
+            Text("Return here from Settings → General → Review setup.")
+                .font(CWFont.body(size: CWFont.s11, weight: .regular))
                 .foregroundColor(.cwFg3)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -247,22 +179,6 @@ struct OnboardingView: View {
             }
         }
         .padding(.top, 14)
-    }
-
-    // MARK: - Backdrop
-
-    @ViewBuilder private var backdrop: some View {
-        ZStack {
-            LinearGradient.cwBackdrop
-            Circle().fill(prefs.accent.opacity(0.10))
-                .frame(width: 500, height: 500).blur(radius: 120)
-                .offset(x: 140, y: -160)
-            Circle().fill(Color.cwAccentSecondary.opacity(0.06))
-                .frame(width: 400, height: 400).blur(radius: 100)
-                .offset(x: -160, y: 200)
-        }
-        .allowsHitTesting(false)
-        .ignoresSafeArea()
     }
 
     // MARK: - Actions
@@ -276,6 +192,7 @@ struct OnboardingView: View {
     private func downloadRecommended() {
         prefs.activeModelID = recommendedModel.id
         isDownloadingRecommended = true
+        downloadTimedOut = false
         let targetID = recommendedModel.id
         Task {
             let deadline = Date().addingTimeInterval(300)   // 5 min
@@ -289,25 +206,82 @@ struct OnboardingView: View {
                     return
                 }
             }
-            await MainActor.run { isDownloadingRecommended = false }
+            await MainActor.run {
+                isDownloadingRecommended = false
+                downloadTimedOut = true
+            }
         }
     }
 
-    /// Pre-select the Shortcut tab in Settings, then open Settings. The
-    /// Settings shell reads `cw.settings.tab` via `@AppStorage`, so writing
-    /// the key first jumps straight to the right pane.
-    private func openShortcutTab() {
-        UserDefaults.standard.set(
-            SettingsView.Tab.shortcut.rawValue,
-            forKey: "cw.settings.tab"
-        )
-        SettingsWindowController.shared.show()
-    }
+    private func openShortcutTab() { SettingsView.open(.shortcut) }
 }
 
-#Preview {
-    OnboardingView()
-        .environmentObject(PreferencesStore.shared)
-        .frame(width: 520, height: 640)
-        .preferredColorScheme(.dark)
+struct PermissionRows: View {
+    @ObservedObject var permissions: PermissionsProbe
+
+    var body: some View {
+        microphoneRow
+        accessibilityRow
+    }
+
+    private var microphoneRow: some View {
+        Row3(label: "Microphone",
+             sub: microphoneSub) {
+            switch permissions.microphone {
+            case .granted:
+                CWToken(text: "Granted",
+                        variant: .downloaded,
+                        indicator: .glyph("✓"))
+            case .notDetermined:
+                CWButton(title: "Request access", variant: .primary) {
+                    permissions.requestMicrophone()
+                }
+            case .denied:
+                CWButton(title: "Open settings",
+                         variant: .ghost,
+                         indicator: .glyph("↗")) {
+                    permissions.openMicrophoneSystemSettings()
+                }
+            }
+        }
+    }
+
+    private var microphoneSub: String {
+        switch permissions.microphone {
+        case .granted:
+            return "CyphrWhispr hears you only while dictation is on."
+        case .notDetermined:
+            return "Required to hear what you say during dictation."
+        case .denied:
+            return "Re-enable Microphone for CyphrWhispr in System Settings → "
+                + "Privacy & Security → Microphone."
+        }
+    }
+
+    private var accessibilityRow: some View {
+        Row3(label: "Accessibility",
+             sub: accessibilitySub) {
+            switch permissions.accessibility {
+            case .granted:
+                CWToken(text: "Granted",
+                        variant: .downloaded,
+                        indicator: .glyph("✓"))
+            case .missing:
+                CWButton(title: "Open settings",
+                         variant: .primary,
+                         indicator: .glyph("↗")) {
+                    permissions.openAccessibilitySystemSettings()
+                }
+            }
+        }
+    }
+
+    private var accessibilitySub: String {
+        switch permissions.accessibility {
+        case .granted:
+            return "Paste the transcript at your cursor."
+        case .missing:
+            return "Allow CyphrWhispr to paste text at your cursor."
+        }
+    }
 }

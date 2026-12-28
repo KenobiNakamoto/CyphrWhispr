@@ -7,25 +7,32 @@ struct CyphrWhisprApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        // We have no SwiftUI scenes — the app lives entirely in the menu bar
-        // and the Settings window we manage in SettingsWindowController.
-        // SwiftUI requires *some* scene to satisfy the App protocol; we use
-        // a Settings scene with EmptyView so it never appears in any menu but
-        // also doesn't cost us a real window.
+        // Route the application menu and ⌘, to the same window as the
+        // status item. The default Settings command would open an empty scene.
         Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") { SettingsWindowController.shared.show() }
+                        .keyboardShortcut(",", modifiers: .command)
+                }
+            }
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let coordinator = AppCoordinator()
+    lazy var coordinator = AppCoordinator()
+    private var isTesting: Bool { NSClassFromString("XCTestCase") != nil }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Hosted unit tests must not register hotkeys, load models, or prompt TCC.
+        guard !isTesting else { return }
         NSApp.setActivationPolicy(.accessory)
         // Touch the launch-at-login service so its init reconciles
         // SMAppService.mainApp.status with our prefs, and subscribes to
         // pref-change notifications for the rest of the session.
         _ = LaunchAtLoginService.shared
+        _ = VelvetStore.shared
         coordinator.start()
 
         // First-run welcome window. Auto-opens once; closing it flips
@@ -48,7 +55,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        coordinator.shutdown()
+        if !isTesting { coordinator.shutdown() }
+    }
+
+    /// Opening the app again while it runs (Finder, Spotlight, Launchpad,
+    /// `open -a CyphrWhispr`) shows Settings. This is the way back in when
+    /// the user has turned on "Hide menu bar icon" — without it the only
+    /// route to Settings was the `cyphr-whispr://open-settings` URL.
+    func applicationShouldHandleReopen(_ sender: NSApplication,
+                                       hasVisibleWindows flag: Bool) -> Bool {
+        guard !isTesting else { return false }
+        // The floating pill or a transcript can count as a visible window.
+        // An explicit reopen should still bring Settings onto this desktop.
+        SettingsWindowController.shared.show()
+        return false
     }
 
     /// Files handed to us via Voice Memos' "Open With" submenu, Finder's
